@@ -15,8 +15,10 @@ from db import Database
 from logic import (
     MANILA_TZ,
     advance_recurring_datetime,
+    format_display_date,
     from_utc_iso_to_manila,
     now_manila,
+    parse_batch_task_lines,
     parse_deadline_date,
     parse_manila_datetime,
     parse_user_task_message,
@@ -161,7 +163,7 @@ class MeetingGroup(app_commands.Group):
     )
     @app_commands.describe(
         title="Meeting title",
-        date="Date in YYYY-MM-DD (e.g. 2026-12-28)",
+        date="Date in MM/DD/YY (e.g. 12/28/26)",
         time_str="24-hour time in HH:MM PHT (e.g. 14:30)",
         channel="Channel to post reminders in (defaults to current channel)",
         notes="Optional agenda or meeting link",
@@ -185,7 +187,7 @@ class MeetingGroup(app_commands.Group):
             dt_manila = parse_manila_datetime(date, time_str)
         except ValueError as exc:
             await interaction.response.send_message(
-                f"Invalid date/time: {exc}\nUse `YYYY-MM-DD` and 24-hour `HH:MM` (e.g. `2026-12-28`, `14:30`).",
+                f"Invalid date/time: {exc}\nUse `MM/DD/YY` and 24-hour `HH:MM` (e.g. `12/28/26`, `14:30`).",
                 ephemeral=True,
             )
             return
@@ -211,7 +213,7 @@ class MeetingGroup(app_commands.Group):
         unix_ts = int(dt_manila.timestamp())
         await interaction.response.send_message(
             f"✅ Scheduled one-off meeting **`#{meeting_id}`**: **{title}**\n"
-            f"📅 `{dt_manila.strftime('%Y-%m-%d %I:%M %p')} PHT` (<t:{unix_ts}:R>) in <#{target_channel_id}>\n"
+            f"📅 `{dt_manila.strftime('%m/%d/%y %I:%M %p')} PHT` (<t:{unix_ts}:R>) in <#{target_channel_id}>\n"
             "I'll ping `@everyone` at **8:00 AM PHT** on that day and **5 minutes before** it starts."
         )
 
@@ -221,7 +223,7 @@ class MeetingGroup(app_commands.Group):
     )
     @app_commands.describe(
         title="Meeting title",
-        start_date="First meeting date in YYYY-MM-DD",
+        start_date="First meeting date in MM/DD/YY (e.g. 12/28/26)",
         time_str="24-hour time in HH:MM PHT (e.g. 09:30)",
         frequency="How often the meeting repeats",
         channel="Channel to post reminders in (defaults to current channel)",
@@ -278,7 +280,7 @@ class MeetingGroup(app_commands.Group):
         unix_ts = int(dt_manila.timestamp())
         await interaction.response.send_message(
             f"✅ Scheduled **{frequency.name.lower()}** meeting **`#{meeting_id}`**: **{title}**\n"
-            f"📅 Next: `{dt_manila.strftime('%Y-%m-%d %I:%M %p')} PHT` (<t:{unix_ts}:R>) in <#{target_channel_id}>\n"
+            f"📅 Next: `{dt_manila.strftime('%m/%d/%y %I:%M %p')} PHT` (<t:{unix_ts}:R>) in <#{target_channel_id}>\n"
             "I'll ping `@everyone` at **8:00 AM PHT** on meeting days and **5 minutes before** start."
         )
 
@@ -307,7 +309,7 @@ class MeetingGroup(app_commands.Group):
             )
             lines.append(
                 f"• **`#{m['id']}`** **{m['title']}** ({freq}) — "
-                f"`{dt_manila.strftime('%Y-%m-%d %I:%M %p')} PHT` in <#{m['channel_id']}>"
+                f"`{dt_manila.strftime('%m/%d/%y %I:%M %p')} PHT` in <#{m['channel_id']}>"
             )
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
@@ -351,6 +353,53 @@ class MeetingGroup(app_commands.Group):
         return choices[:25]
 
 
+class BatchAddTasksModal(discord.ui.Modal, title="Batch Add Tasks"):
+    tasks_input = discord.ui.TextInput(
+        label="Tasks (one per line)",
+        style=discord.TextStyle.paragraph,
+        placeholder="Finish landing page | 12/28/26\nReview PR | 01/05/27\nUpdate docs",
+        required=True,
+        max_length=2000,
+    )
+
+    def __init__(self, guild_id: int, channel_id: int, owner_user_id: int) -> None:
+        super().__init__()
+        self.guild_id = guild_id
+        self.channel_id = channel_id
+        self.owner_user_id = owner_user_id
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        items = parse_batch_task_lines(self.tasks_input.value)
+        if not items:
+            await interaction.response.send_message(
+                "No valid tasks found. Enter one task per line (e.g. `Fix login | 12/28/26`).",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        task_list = db.get_or_create_task_list(
+            guild_id=self.guild_id,
+            channel_id=self.channel_id,
+            owner_user_id=self.owner_user_id,
+        )
+        added_ids: list[int] = []
+        for title, iso_deadline in items:
+            tid = db.add_task(
+                task_list_id=task_list["id"],
+                title=title,
+                deadline=iso_deadline,
+                status="todo",
+            )
+            added_ids.append(tid)
+
+        await sync_or_post_task_list_message(bot, self.channel_id)
+        await interaction.followup.send(
+            f"✅ Added **{len(added_ids)}** tasks (`#{added_ids[0]}`–`#{added_ids[-1]}`) and updated the list!",
+            ephemeral=True,
+        )
+
+
 # ======================================================================
 # /task commands (designed for per-person threads)
 # ======================================================================
@@ -391,27 +440,18 @@ class TaskGroup(app_commands.Group):
 
     @app_commands.command(
         name="add",
-        description="Add a task to this thread's task list (updates instantly).",
+        description="Add a task to this thread's task list (starts as To Do, or Due Soon if ≤3 days).",
     )
     @app_commands.describe(
         title="Task description",
-        deadline="Optional deadline in YYYY-MM-DD (Asia/Manila)",
-        status="Initial status",
+        deadline="Optional deadline in MM/DD/YY (e.g. 12/28/26)",
         owner="Owner (only needed if initializing this thread for the first time)",
-    )
-    @app_commands.choices(
-        status=[
-            app_commands.Choice(name="To Do (🟦)", value="todo"),
-            app_commands.Choice(name="In Progress (🟨)", value="in_progress"),
-            app_commands.Choice(name="Done (🟩)", value="done"),
-        ]
     )
     async def add_task(
         self,
         interaction: discord.Interaction,
         title: str,
         deadline: Optional[str] = None,
-        status: Optional[app_commands.Choice[str]] = None,
         owner: Optional[discord.Member] = None,
     ) -> None:
         if not interaction.guild_id or not interaction.channel_id:
@@ -426,7 +466,7 @@ class TaskGroup(app_commands.Group):
                 iso_deadline = parse_deadline_date(deadline)
             except ValueError:
                 await interaction.response.send_message(
-                    "Invalid deadline format. Use `YYYY-MM-DD` (e.g. `2026-12-30`).",
+                    "Invalid deadline format. Use `MM/DD/YY` (e.g. `12/28/26`).",
                     ephemeral=True,
                 )
                 return
@@ -441,14 +481,40 @@ class TaskGroup(app_commands.Group):
             task_list_id=task_list["id"],
             title=title.strip(),
             deadline=iso_deadline,
-            status=status.value if status else "todo",
+            status="todo",
         )
         await sync_or_post_task_list_message(bot, interaction.channel_id)
         await interaction.followup.send(
             f"✅ Added task `[#{task_id}]`: **{title}**"
-            + (f" (due `{iso_deadline}`)" if iso_deadline else ""),
+            + (f" (due `{format_display_date(iso_deadline)}`)" if iso_deadline else ""),
             ephemeral=True,
         )
+
+    @app_commands.command(
+        name="batch_add",
+        description="Open a box to paste/add multiple tasks at once (one per line).",
+    )
+    @app_commands.describe(
+        owner="Owner (only needed if initializing this thread for the first time)"
+    )
+    async def batch_add_tasks(
+        self,
+        interaction: discord.Interaction,
+        owner: Optional[discord.Member] = None,
+    ) -> None:
+        if not interaction.guild_id or not interaction.channel_id:
+            await interaction.response.send_message(
+                "This command can only be used inside a server.", ephemeral=True
+            )
+            return
+
+        owner_id = owner.id if owner else interaction.user.id
+        modal = BatchAddTasksModal(
+            guild_id=interaction.guild_id,
+            channel_id=interaction.channel_id,
+            owner_user_id=owner_id,
+        )
+        await interaction.response.send_modal(modal)
 
     @app_commands.command(
         name="edit",
@@ -457,7 +523,7 @@ class TaskGroup(app_commands.Group):
     @app_commands.describe(
         task_id="Task ID to edit",
         title="New task title",
-        deadline="New deadline YYYY-MM-DD, or 'none' to clear",
+        deadline="New deadline MM/DD/YY (e.g. 12/28/26), or 'none' to clear",
         status="New status",
     )
     @app_commands.choices(
@@ -502,7 +568,8 @@ class TaskGroup(app_commands.Group):
                     iso_deadline = parse_deadline_date(deadline)
                 except ValueError:
                     await interaction.response.send_message(
-                        "Invalid deadline. Use `YYYY-MM-DD` or `none`.", ephemeral=True
+                        "Invalid deadline. Use `MM/DD/YY` (e.g. `12/28/26`) or `none`.",
+                        ephemeral=True,
                     )
                     return
 
@@ -696,7 +763,7 @@ class TaskGroup(app_commands.Group):
         for t in tasks_rows:
             label = f"#{t['id']} {t['title']}"
             if t.get("deadline"):
-                label += f" ({t['deadline']})"
+                label += f" ({format_display_date(t['deadline'])})"
             if current.lower() in label.lower():
                 choices.append(app_commands.Choice(name=label[:100], value=t["id"]))
         return choices[:25]
@@ -727,7 +794,7 @@ async def meeting_scheduler_loop() -> None:
                 notes_line = f"\n📝 {m['notes']}" if m.get("notes") else ""
                 await channel.send(
                     f"@everyone 📅 **Meeting Today:** **{m['title']}**\n"
-                    f"🕒 `{meeting_dt.strftime('%Y-%m-%d %I:%M %p')} PHT` (<t:{unix_ts}:R>){notes_line}"
+                    f"🕒 `{meeting_dt.strftime('%m/%d/%y %I:%M %p')} PHT` (<t:{unix_ts}:R>){notes_line}"
                 )
             db.mark_meeting_morning_ping(m["id"], today_str)
 
@@ -781,7 +848,7 @@ async def task_deadline_ping_loop() -> None:
         channel = await fetch_messageable(bot, channel_id)
         if channel:
             bullets = "\n".join(
-                f"• `[#{i['id']}]` **{i['title']}** (due `{i['deadline']}`)"
+                f"• `[#{i['id']}]` **{i['title']}** (due `{format_display_date(i['deadline'])}`)"
                 for i in items
             )
             await channel.send(
@@ -794,7 +861,7 @@ async def task_deadline_ping_loop() -> None:
         channel = await fetch_messageable(bot, channel_id)
         if channel:
             bullets = "\n".join(
-                f"• `[#{i['id']}]` **{i['title']}** (due today `{i['deadline']}`)"
+                f"• `[#{i['id']}]` **{i['title']}** (due today `{format_display_date(i['deadline'])}`)"
                 for i in items
             )
             await channel.send(

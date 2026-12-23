@@ -21,10 +21,10 @@ SQUARE_DONE = "🟩"
 
 STATUS_LEGEND = (
     "**Task Status Legend**\n"
-    f"{SQUARE_OVERDUE} Overdue  |  "
-    f"{SQUARE_DUE_SOON} Due Soon (≤3 days)  |  "
-    f"{SQUARE_IN_PROGRESS} In Progress  |  "
-    f"{SQUARE_TODO} To Do  |  "
+    f"{SQUARE_OVERDUE} Overdue\n"
+    f"{SQUARE_DUE_SOON} Due Soon (≤3 days)\n"
+    f"{SQUARE_IN_PROGRESS} In Progress\n"
+    f"{SQUARE_TODO} To Do\n"
     f"{SQUARE_DONE} Done"
 )
 
@@ -36,6 +36,8 @@ _SQUARE_TO_STATUS = {
     SQUARE_DONE: "done",
 }
 
+_DATE_TOKEN = r"(?:\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2})"
+
 _LINE_PATTERN = re.compile(
     r"^\s*(?P<square>[🟥🟧🟨🟦🟩])\s*(?:\[(?:#)?(?P<id>\d+)\]\s*)?(?P<rest>.+?)\s*$"
 )
@@ -43,11 +45,11 @@ _CHECKBOX_PATTERN = re.compile(
     r"^\s*[-*]\s*\[(?P<mark>[ xX])\]\s*(?P<rest>.+?)\s*$"
 )
 _DEADLINE_PIPE_PATTERN = re.compile(
-    r"\s*(?:\||—|-)\s*(?:due:?\s*)?(?P<date>\d{4}-\d{2}-\d{2})\s*$",
+    rf"\s*(?:\||—|-)\s*(?:due:?\s*)?(?P<date>{_DATE_TOKEN})\s*$",
     re.IGNORECASE,
 )
 _DEADLINE_PAREN_PATTERN = re.compile(
-    r"\s*\((?:due:?\s*)?(?P<date>\d{4}-\d{2}-\d{2})\)\s*$",
+    rf"\s*\((?:due:?\s*)?(?P<date>{_DATE_TOKEN})\)\s*$",
     re.IGNORECASE,
 )
 
@@ -64,20 +66,47 @@ def now_manila() -> datetime:
     return datetime.now(MANILA_TZ)
 
 
+def parse_flexible_date(date_str: str) -> date:
+    """Parse MM/DD/YY (preferred), MM/DD/YYYY, MM-DD-YY, or YYYY-MM-DD."""
+    s = date_str.strip()
+    iso_match = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", s)
+    if iso_match:
+        y, m, d = map(int, iso_match.groups())
+        return date(y, m, d)
+
+    mdy_match = re.fullmatch(r"(\d{1,2})[/-](\d{1,2})[/-](\d{2}|\d{4})", s)
+    if mdy_match:
+        m_str, d_str, y_str = mdy_match.groups()
+        m, d = int(m_str), int(d_str)
+        y = int(y_str)
+        if len(y_str) == 2:
+            y += 2000
+        return date(y, m, d)
+
+    raise ValueError(
+        "Use MM/DD/YY format (e.g. `12/28/26` or `01/05/27`)."
+    )
+
+
+def parse_deadline_date(date_str: str) -> str:
+    """Validate flexible date and return canonical YYYY-MM-DD ISO string."""
+    return parse_flexible_date(date_str).isoformat()
+
+
+def format_display_date(iso_date: str) -> str:
+    """Format canonical YYYY-MM-DD as MM/DD/YY for Discord display."""
+    return date.fromisoformat(iso_date).strftime("%m/%d/%y")
+
+
 def parse_manila_datetime(date_str: str, time_str: str) -> datetime:
-    """Parse YYYY-MM-DD and HH:MM (24-hour) as an Asia/Manila aware datetime."""
-    parsed_date = date.fromisoformat(date_str.strip())
+    """Parse date (MM/DD/YY or YYYY-MM-DD) and HH:MM (24-hour) as Asia/Manila."""
+    parsed_date = parse_flexible_date(date_str)
     parts = time_str.strip().split(":")
     if len(parts) != 2:
         raise ValueError("Time must be in HH:MM 24-hour format (e.g. 14:30).")
     hour, minute = int(parts[0]), int(parts[1])
     parsed_time = time(hour=hour, minute=minute)
     return datetime.combine(parsed_date, parsed_time, tzinfo=MANILA_TZ)
-
-
-def parse_deadline_date(date_str: str) -> str:
-    """Validate YYYY-MM-DD and return canonical ISO date string."""
-    return date.fromisoformat(date_str.strip()).isoformat()
 
 
 def to_utc_iso(dt: datetime) -> str:
@@ -135,7 +164,7 @@ def render_task_list_message(
     tasks: list[dict],
     today: Optional[date] = None,
 ) -> str:
-    """Render the full task list message including the colored square legend."""
+    """Render the full task list message including the one-per-line colored square legend."""
     today = today or now_manila().date()
     lines = [
         f"📋 **Task List for <@{owner_user_id}>**",
@@ -144,7 +173,7 @@ def render_task_list_message(
     ]
 
     if not tasks:
-        lines.append("_No tasks yet. Use `/task add` to add one!_")
+        lines.append("_No tasks yet. Use `/task add` or `/task batch_add` to add tasks!_")
     else:
         for task in tasks:
             square = compute_task_square(
@@ -156,7 +185,9 @@ def render_task_list_message(
             if task["status"] == "done":
                 title = f"~~{title}~~"
             deadline_part = (
-                f" — due `{task['deadline']}`" if task.get("deadline") else ""
+                f" — due `{format_display_date(task['deadline'])}`"
+                if task.get("deadline")
+                else ""
             )
             lines.append(f"{square} `[#{task['id']}]` {title}{deadline_part}")
 
@@ -168,7 +199,7 @@ def render_task_list_message(
 
 
 def _extract_deadline(text: str) -> tuple[str, Optional[str]]:
-    """Extract trailing YYYY-MM-DD deadline from pipe or parenthesized suffix."""
+    """Extract trailing deadline (MM/DD/YY or YYYY-MM-DD) from pipe or parens."""
     for pattern in (_DEADLINE_PIPE_PATTERN, _DEADLINE_PAREN_PATTERN):
         match = pattern.search(text)
         if match:
@@ -181,16 +212,29 @@ def _extract_deadline(text: str) -> tuple[str, Optional[str]]:
     return text.strip(), None
 
 
-def parse_user_task_message(content: str) -> list[ParsedTaskLine]:
-    """Parse tasks from a user-edited message in a thread.
+def parse_batch_task_lines(text: str) -> list[tuple[str, Optional[str]]]:
+    """Parse multi-line batch task input into (title, canonical_iso_deadline) pairs.
 
     Supports lines like:
-      🟦 Fix login bug | 2026-12-28
-      🟨 Write API docs (2026-12-30)
-      🟩 Deploy bot
-      - [ ] Review PR | 2026-12-27
-      - [x] Setup repo
+      Finish landing page | 12/28/26
+      Review PR (01/05/27)
+      - Update docs | 12/30/26
+      Plain task without deadline
     """
+    results: list[tuple[str, Optional[str]]] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        line = re.sub(r"^[-*•]\s+", "", line)
+        title, deadline = _extract_deadline(line)
+        if title:
+            results.append((title, deadline))
+    return results
+
+
+def parse_user_task_message(content: str) -> list[ParsedTaskLine]:
+    """Parse tasks from a user-edited message in a thread."""
     parsed: list[ParsedTaskLine] = []
     for raw_line in content.splitlines():
         line = raw_line.strip()
@@ -201,9 +245,7 @@ def parse_user_task_message(content: str) -> list[ParsedTaskLine]:
         if match:
             square = match.group("square")
             task_id_str = match.group("id")
-            rest = match.group("rest")
-            # Strip optional markdown strikethrough if user copied done format
-            rest = rest.strip()
+            rest = match.group("rest").strip()
             if rest.startswith("~~") and rest.endswith("~~") and len(rest) > 4:
                 rest = rest[2:-2].strip()
             title, deadline = _extract_deadline(rest)

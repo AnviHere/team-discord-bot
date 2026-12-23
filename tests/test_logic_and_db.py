@@ -11,8 +11,12 @@ from logic import (
     SQUARE_IN_PROGRESS,
     SQUARE_OVERDUE,
     SQUARE_TODO,
+    STATUS_LEGEND,
     advance_recurring_datetime,
     compute_task_square,
+    format_display_date,
+    parse_batch_task_lines,
+    parse_deadline_date,
     parse_manila_datetime,
     parse_user_task_message,
     render_task_list_message,
@@ -21,16 +25,29 @@ from logic import (
 
 
 class LogicTests(unittest.TestCase):
+    def test_status_legend_is_one_color_per_line(self) -> None:
+        lines = STATUS_LEGEND.splitlines()
+        self.assertEqual(len(lines), 6)
+        self.assertTrue(lines[1].startswith(SQUARE_OVERDUE))
+        self.assertTrue(lines[2].startswith(SQUARE_DUE_SOON))
+        self.assertTrue(lines[3].startswith(SQUARE_IN_PROGRESS))
+        self.assertTrue(lines[4].startswith(SQUARE_TODO))
+        self.assertTrue(lines[5].startswith(SQUARE_DONE))
+
+    def test_mm_dd_yy_parsing_and_display(self) -> None:
+        self.assertEqual(parse_deadline_date("1/5/27"), "2027-01-05")
+        self.assertEqual(parse_deadline_date("12/28/26"), "2026-12-28")
+        self.assertEqual(format_display_date("2027-01-05"), "01/05/27")
+
     def test_parse_manila_datetime_and_utc_conversion(self) -> None:
-        dt = parse_manila_datetime("2026-12-25", "08:00")
+        dt = parse_manila_datetime("12/25/26", "08:00")
         self.assertEqual(dt.tzinfo, MANILA_TZ)
         self.assertEqual(dt.hour, 8)
-        # 08:00 Asia/Manila == 00:00 UTC
         utc_iso = to_utc_iso(dt)
         self.assertTrue(utc_iso.startswith("2026-12-25T00:00:00"))
 
     def test_advance_recurring_monthly_clamps_end_of_month(self) -> None:
-        jan31 = parse_manila_datetime("2026-01-31", "09:00")
+        jan31 = parse_manila_datetime("01/31/26", "09:00")
         feb = advance_recurring_datetime(jan31, "monthly")
         self.assertEqual(feb.date(), date(2026, 2, 28))
         self.assertEqual(feb.hour, 9)
@@ -45,7 +62,7 @@ class LogicTests(unittest.TestCase):
         self.assertEqual(compute_task_square("todo", "2026-12-30", today), SQUARE_TODO)
         self.assertEqual(compute_task_square("todo", None, today), SQUARE_TODO)
 
-    def test_render_task_list_message_contains_legend_and_tasks(self) -> None:
+    def test_render_task_list_message_contains_legend_and_mmddyy(self) -> None:
         today = date(2026, 12, 23)
         msg = render_task_list_message(
             owner_user_id=123456,
@@ -57,13 +74,29 @@ class LogicTests(unittest.TestCase):
         )
         self.assertIn("Task Status Legend", msg)
         self.assertIn("<@123456>", msg)
-        self.assertIn(f"{SQUARE_DUE_SOON} `[#1]` Fix auth — due `2026-12-26`", msg)
-        self.assertIn(f"{SQUARE_DONE} `[#2]` ~~Ship v1~~ — due `2026-12-21`", msg)
+        self.assertIn(f"{SQUARE_DUE_SOON} `[#1]` Fix auth — due `12/26/26`", msg)
+        self.assertIn(f"{SQUARE_DONE} `[#2]` ~~Ship v1~~ — due `12/21/26`", msg)
+
+    def test_parse_batch_task_lines(self) -> None:
+        raw = """
+        - Finish landing page | 12/28/26
+        Review PR (1/5/27)
+        Update docs
+        """
+        items = parse_batch_task_lines(raw)
+        self.assertEqual(
+            items,
+            [
+                ("Finish landing page", "2026-12-28"),
+                ("Review PR", "2027-01-05"),
+                ("Update docs", None),
+            ],
+        )
 
     def test_parse_user_task_message(self) -> None:
         content = """
-        🟦 Build landing page | 2026-12-29
-        🟨 [#4] API integration (2026-12-27)
+        🟦 Build landing page | 12/29/26
+        🟨 [#4] API integration (12/27/26)
         🟩 ~~Setup repo~~
         - [ ] Write tests | 2026-12-25
         - [x] Create Discord app
@@ -134,7 +167,6 @@ class DatabaseTests(unittest.TestCase):
         t = self.db.get_task(tid)
         self.assertEqual(t["ping_3d_sent"], 1)
 
-        # Changing deadline should reset ping flags
         self.db.update_task(tid, deadline="2026-12-29")
         t2 = self.db.get_task(tid)
         self.assertEqual(t2["ping_3d_sent"], 0)
