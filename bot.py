@@ -50,6 +50,7 @@ class TeamBot(commands.Bot):
 
     async def setup_hook(self) -> None:
         self.add_view(TaskListActionsView())
+        self.add_view(MeetingPanelView())
         self.tree.add_command(MeetingGroup())
         self.tree.add_command(TaskGroup())
         await self.tree.sync()
@@ -357,6 +358,296 @@ class MeetingGroup(app_commands.Group):
             if current.lower() in label.lower():
                 choices.append(app_commands.Choice(name=label[:100], value=m["id"]))
         return choices[:25]
+
+    @app_commands.command(
+        name="panel",
+        description="Post the interactive Meeting Reminders panel with buttons in this channel.",
+    )
+    async def post_panel(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild_id or not interaction.channel_id:
+            await interaction.response.send_message(
+                "This command can only be used inside a server.", ephemeral=True
+            )
+            return
+
+        content = (
+            "📅 **Team Meeting Reminders (Asia/Manila)**\n"
+            "Use the buttons below to schedule or stop meetings for this channel:\n"
+            "• **One-Time Meeting** — Schedule a single meeting\n"
+            "• **Recurring Meeting** — Schedule daily, weekly, biweekly, or monthly meetings\n"
+            "• **Stop / Cancel** — Cancel any active one-time or recurring meeting\n\n"
+            "_Reminders ping `@everyone` at **8:00 AM PHT** on meeting day and **5 minutes before** start._"
+        )
+        await interaction.response.send_message(content, view=MeetingPanelView())
+
+
+class OneTimeMeetingModal(discord.ui.Modal, title="Schedule One-Time Meeting"):
+    title_input = discord.ui.TextInput(
+        label="Meeting title",
+        placeholder="e.g. Sprint Planning",
+        required=True,
+        max_length=150,
+    )
+    date_input = discord.ui.TextInput(
+        label="Date (MM/DD or MM/DD/YY; year opt.)",
+        placeholder="e.g. 12/28 or 01/05/27",
+        required=True,
+        max_length=20,
+    )
+    time_input = discord.ui.TextInput(
+        label="Time (24h HH:MM PHT, e.g. 14:30)",
+        placeholder="e.g. 14:30",
+        required=True,
+        max_length=10,
+    )
+    notes_input = discord.ui.TextInput(
+        label="Notes / link (optional)",
+        placeholder="Agenda or Google Meet / Zoom link",
+        required=False,
+        max_length=300,
+    )
+
+    def __init__(self, guild_id: int, channel_id: int) -> None:
+        super().__init__()
+        self.guild_id = guild_id
+        self.channel_id = channel_id
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        try:
+            dt_manila = parse_manila_datetime(
+                self.date_input.value, self.time_input.value
+            )
+        except ValueError as exc:
+            await interaction.response.send_message(
+                f"Invalid date/time: {exc}", ephemeral=True
+            )
+            return
+
+        if dt_manila <= now_manila():
+            await interaction.response.send_message(
+                "That date/time is already in the past (Asia/Manila).", ephemeral=True
+            )
+            return
+
+        title = self.title_input.value.strip()
+        notes = self.notes_input.value.strip()
+        meeting_id = db.create_meeting(
+            guild_id=self.guild_id,
+            channel_id=self.channel_id,
+            title=title,
+            notes=notes,
+            meeting_type="once",
+            recurrence_rule=None,
+            next_run_at_utc=to_utc_iso(dt_manila),
+            created_by=interaction.user.id,
+        )
+        unix_ts = int(dt_manila.timestamp())
+        await interaction.response.send_message(
+            f"✅ Scheduled one-off meeting **`#{meeting_id}`**: **{title}**\n"
+            f"📅 `{dt_manila.strftime('%m/%d/%y %I:%M %p')} PHT` (<t:{unix_ts}:R>) in <#{self.channel_id}>"
+        )
+
+
+class RecurringMeetingModal(discord.ui.Modal, title="Schedule Recurring Meeting"):
+    title_input = discord.ui.TextInput(
+        label="Meeting title",
+        placeholder="e.g. Daily Standup",
+        required=True,
+        max_length=150,
+    )
+    date_input = discord.ui.TextInput(
+        label="First date (MM/DD or MM/DD/YY; year opt.)",
+        placeholder="e.g. 12/28 or 01/05/27",
+        required=True,
+        max_length=20,
+    )
+    time_input = discord.ui.TextInput(
+        label="Time (24h HH:MM PHT, e.g. 09:30)",
+        placeholder="e.g. 09:30",
+        required=True,
+        max_length=10,
+    )
+    notes_input = discord.ui.TextInput(
+        label="Notes / link (optional)",
+        placeholder="Agenda or Google Meet / Zoom link",
+        required=False,
+        max_length=300,
+    )
+
+    def __init__(self, guild_id: int, channel_id: int, frequency: str) -> None:
+        super().__init__()
+        self.guild_id = guild_id
+        self.channel_id = channel_id
+        self.frequency = frequency
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        try:
+            dt_manila = parse_manila_datetime(
+                self.date_input.value, self.time_input.value
+            )
+        except ValueError as exc:
+            await interaction.response.send_message(
+                f"Invalid date/time: {exc}", ephemeral=True
+            )
+            return
+
+        now = now_manila()
+        while dt_manila <= now:
+            dt_manila = advance_recurring_datetime(dt_manila, self.frequency)
+
+        title = self.title_input.value.strip()
+        notes = self.notes_input.value.strip()
+        meeting_id = db.create_meeting(
+            guild_id=self.guild_id,
+            channel_id=self.channel_id,
+            title=title,
+            notes=notes,
+            meeting_type="recurring",
+            recurrence_rule=self.frequency,
+            next_run_at_utc=to_utc_iso(dt_manila),
+            created_by=interaction.user.id,
+        )
+        unix_ts = int(dt_manila.timestamp())
+        await interaction.response.send_message(
+            f"✅ Scheduled **{self.frequency}** meeting **`#{meeting_id}`**: **{title}**\n"
+            f"📅 Next: `{dt_manila.strftime('%m/%d/%y %I:%M %p')} PHT` (<t:{unix_ts}:R>) in <#{self.channel_id}>"
+        )
+
+
+class RecurringFrequencySelect(discord.ui.Select):
+    def __init__(self, guild_id: int, channel_id: int) -> None:
+        self.guild_id = guild_id
+        self.channel_id = channel_id
+        options = [
+            discord.SelectOption(label="Daily", value="daily", emoji="📆"),
+            discord.SelectOption(label="Weekly", value="weekly", emoji="🗓️"),
+            discord.SelectOption(
+                label="Biweekly (every 2 weeks)", value="biweekly", emoji="🔁"
+            ),
+            discord.SelectOption(label="Monthly", value="monthly", emoji="📅"),
+        ]
+        super().__init__(
+            placeholder="Choose how often the meeting repeats...",
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(
+            RecurringMeetingModal(
+                self.guild_id, self.channel_id, frequency=self.values[0]
+            )
+        )
+
+
+class RecurringFrequencyView(discord.ui.View):
+    def __init__(self, guild_id: int, channel_id: int) -> None:
+        super().__init__(timeout=180)
+        self.add_item(RecurringFrequencySelect(guild_id, channel_id))
+
+
+class StopMeetingSelect(discord.ui.Select):
+    def __init__(self, guild_id: int, meetings: list[dict]) -> None:
+        self.guild_id = guild_id
+        options = []
+        for m in meetings[:25]:
+            dt_manila = from_utc_iso_to_manila(m["next_run_at"])
+            kind = (
+                f"recurring: {m['recurrence_rule']}"
+                if m["meeting_type"] == "recurring"
+                else "one-time"
+            )
+            options.append(
+                discord.SelectOption(
+                    label=f"#{m['id']} {m['title']}"[:100],
+                    description=f"{kind} | {dt_manila.strftime('%m/%d/%y %I:%M %p')} PHT",
+                    value=str(m["id"]),
+                )
+            )
+        super().__init__(
+            placeholder="Select 1 or more meetings to stop...",
+            min_values=1,
+            max_values=len(options),
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        ids = [int(v) for v in self.values]
+        for mid in ids:
+            db.stop_meeting(self.guild_id, mid)
+        tags = ", ".join(f"`#{i}`" for i in ids)
+        await interaction.edit_original_response(
+            content=f"🛑 Stopped **{len(ids)}** meeting(s): {tags}",
+            view=None,
+        )
+
+
+class StopMeetingView(discord.ui.View):
+    def __init__(self, guild_id: int, meetings: list[dict]) -> None:
+        super().__init__(timeout=180)
+        self.add_item(StopMeetingSelect(guild_id, meetings))
+
+
+class MeetingPanelView(discord.ui.View):
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="One-Time Meeting",
+        emoji="📅",
+        style=discord.ButtonStyle.primary,
+        custom_id="meeting_panel:once",
+    )
+    async def once_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not interaction.guild_id or not interaction.channel_id:
+            return
+        await interaction.response.send_modal(
+            OneTimeMeetingModal(interaction.guild_id, interaction.channel_id)
+        )
+
+    @discord.ui.button(
+        label="Recurring Meeting",
+        emoji="🔁",
+        style=discord.ButtonStyle.secondary,
+        custom_id="meeting_panel:recurring",
+    )
+    async def recurring_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not interaction.guild_id or not interaction.channel_id:
+            return
+        await interaction.response.send_message(
+            "Select the meeting frequency:",
+            view=RecurringFrequencyView(interaction.guild_id, interaction.channel_id),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
+        label="Stop / Cancel",
+        emoji="🛑",
+        style=discord.ButtonStyle.danger,
+        custom_id="meeting_panel:stop",
+    )
+    async def stop_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not interaction.guild_id:
+            return
+        meetings = db.list_active_meetings(interaction.guild_id)
+        if not meetings:
+            await interaction.response.send_message(
+                "There are no active meetings to stop.", ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            "Select 1 or more meetings to stop:",
+            view=StopMeetingView(interaction.guild_id, meetings),
+            ephemeral=True,
+        )
 
 
 class BatchAddTasksModal(discord.ui.Modal, title="Batch Add Tasks"):
