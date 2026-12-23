@@ -1,0 +1,840 @@
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+from datetime import time
+from typing import Optional
+
+import discord
+from discord import app_commands
+from discord.ext import commands, tasks
+from dotenv import load_dotenv
+
+from db import Database
+from logic import (
+    MANILA_TZ,
+    advance_recurring_datetime,
+    from_utc_iso_to_manila,
+    now_manila,
+    parse_deadline_date,
+    parse_manila_datetime,
+    parse_user_task_message,
+    render_task_list_message,
+    to_utc_iso,
+)
+
+load_dotenv()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("team-bot")
+
+db = Database()
+
+
+def _text_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+class TeamBot(commands.Bot):
+    def __init__(self) -> None:
+        intents = discord.Intents.default()
+        intents.message_content = True
+        super().__init__(command_prefix="!", intents=intents)
+
+    async def setup_hook(self) -> None:
+        self.tree.add_command(MeetingGroup())
+        self.tree.add_command(TaskGroup())
+        await self.tree.sync()
+        meeting_scheduler_loop.start()
+        task_deadline_ping_loop.start()
+        task_list_refresh_loop.start()
+        logger.info("Slash commands synced and background loops started.")
+
+    async def on_ready(self) -> None:
+        logger.info("Logged in as %s (ID: %s)", self.user, self.user.id if self.user else "?")
+
+    async def on_message_edit(
+        self, before: discord.Message, after: discord.Message
+    ) -> None:
+        if after.author.bot or not after.content:
+            return
+        task_list = db.get_task_list_by_linked_message(after.id)
+        if not task_list:
+            return
+        parsed = parse_user_task_message(after.content)
+        if not parsed:
+            return
+        db.sync_tasks_from_parsed(task_list["id"], parsed)
+        await sync_or_post_task_list_message(self, task_list["channel_id"])
+
+
+bot = TeamBot()
+
+
+async def fetch_messageable(
+    client: discord.Client, channel_id: int
+) -> Optional[discord.abc.Messageable]:
+    channel = client.get_channel(channel_id)
+    if channel is None:
+        try:
+            channel = await client.fetch_channel(channel_id)
+        except discord.DiscordException as exc:
+            logger.warning("Could not fetch channel/thread %s: %s", channel_id, exc)
+            return None
+    if isinstance(channel, discord.abc.Messageable):
+        return channel
+    return None
+
+
+async def sync_or_post_task_list_message(
+    client: discord.Client,
+    channel_id: int,
+    *,
+    bump: bool = False,
+) -> Optional[discord.Message]:
+    """Render the task list for a thread/channel and edit or repost the bot message."""
+    task_list = db.get_task_list_by_channel(channel_id)
+    if not task_list:
+        return None
+
+    channel = await fetch_messageable(client, channel_id)
+    if channel is None:
+        return None
+
+    tasks_rows = db.get_tasks_for_list(task_list["id"])
+    rendered = render_task_list_message(
+        owner_user_id=task_list["owner_user_id"],
+        tasks=tasks_rows,
+        today=now_manila().date(),
+    )
+    rendered_hash = _text_hash(rendered)
+
+    bot_msg_id = task_list.get("bot_message_id")
+    existing_msg: Optional[discord.Message] = None
+    if bot_msg_id:
+        try:
+            existing_msg = await channel.fetch_message(bot_msg_id)
+        except discord.NotFound:
+            existing_msg = None
+        except discord.DiscordException as exc:
+            logger.warning("Failed to fetch bot task message %s: %s", bot_msg_id, exc)
+
+    if bump:
+        if existing_msg is not None:
+            try:
+                await existing_msg.delete()
+            except discord.DiscordException:
+                pass
+        sent = await channel.send(rendered)
+        db.update_task_list_bot_message(task_list["id"], sent.id, rendered_hash)
+        return sent
+
+    if existing_msg is not None:
+        if task_list.get("last_rendered_hash") != rendered_hash or existing_msg.content != rendered:
+            await existing_msg.edit(content=rendered)
+            db.update_task_list_hash(task_list["id"], rendered_hash)
+        return existing_msg
+
+    sent = await channel.send(rendered)
+    db.update_task_list_bot_message(task_list["id"], sent.id, rendered_hash)
+    return sent
+
+
+# ======================================================================
+# /meeting commands
+# ======================================================================
+class MeetingGroup(app_commands.Group):
+    def __init__(self) -> None:
+        super().__init__(
+            name="meeting",
+            description="Schedule and manage one-off or recurring team meetings (Asia/Manila).",
+        )
+
+    @app_commands.command(
+        name="add_once",
+        description="Schedule a one-off meeting reminder (Asia/Manila).",
+    )
+    @app_commands.describe(
+        title="Meeting title",
+        date="Date in YYYY-MM-DD (e.g. 2026-12-28)",
+        time_str="24-hour time in HH:MM PHT (e.g. 14:30)",
+        channel="Channel to post reminders in (defaults to current channel)",
+        notes="Optional agenda or meeting link",
+    )
+    async def add_once(
+        self,
+        interaction: discord.Interaction,
+        title: str,
+        date: str,
+        time_str: str,
+        channel: Optional[discord.TextChannel] = None,
+        notes: str = "",
+    ) -> None:
+        if not interaction.guild_id or not interaction.channel_id:
+            await interaction.response.send_message(
+                "This command can only be used inside a server.", ephemeral=True
+            )
+            return
+
+        try:
+            dt_manila = parse_manila_datetime(date, time_str)
+        except ValueError as exc:
+            await interaction.response.send_message(
+                f"Invalid date/time: {exc}\nUse `YYYY-MM-DD` and 24-hour `HH:MM` (e.g. `2026-12-28`, `14:30`).",
+                ephemeral=True,
+            )
+            return
+
+        if dt_manila <= now_manila():
+            await interaction.response.send_message(
+                "That date/time is already in the past (Asia/Manila).", ephemeral=True
+            )
+            return
+
+        target_channel_id = channel.id if channel else interaction.channel_id
+        meeting_id = db.create_meeting(
+            guild_id=interaction.guild_id,
+            channel_id=target_channel_id,
+            title=title.strip(),
+            notes=notes.strip(),
+            meeting_type="once",
+            recurrence_rule=None,
+            next_run_at_utc=to_utc_iso(dt_manila),
+            created_by=interaction.user.id,
+        )
+
+        unix_ts = int(dt_manila.timestamp())
+        await interaction.response.send_message(
+            f"✅ Scheduled one-off meeting **`#{meeting_id}`**: **{title}**\n"
+            f"📅 `{dt_manila.strftime('%Y-%m-%d %I:%M %p')} PHT` (<t:{unix_ts}:R>) in <#{target_channel_id}>\n"
+            "I'll ping `@everyone` at **8:00 AM PHT** on that day and **5 minutes before** it starts."
+        )
+
+    @app_commands.command(
+        name="add_recurring",
+        description="Schedule a recurring meeting reminder (Asia/Manila).",
+    )
+    @app_commands.describe(
+        title="Meeting title",
+        start_date="First meeting date in YYYY-MM-DD",
+        time_str="24-hour time in HH:MM PHT (e.g. 09:30)",
+        frequency="How often the meeting repeats",
+        channel="Channel to post reminders in (defaults to current channel)",
+        notes="Optional agenda or meeting link",
+    )
+    @app_commands.choices(
+        frequency=[
+            app_commands.Choice(name="Daily", value="daily"),
+            app_commands.Choice(name="Weekly", value="weekly"),
+            app_commands.Choice(name="Biweekly (every 2 weeks)", value="biweekly"),
+            app_commands.Choice(name="Monthly", value="monthly"),
+        ]
+    )
+    async def add_recurring(
+        self,
+        interaction: discord.Interaction,
+        title: str,
+        start_date: str,
+        time_str: str,
+        frequency: app_commands.Choice[str],
+        channel: Optional[discord.TextChannel] = None,
+        notes: str = "",
+    ) -> None:
+        if not interaction.guild_id or not interaction.channel_id:
+            await interaction.response.send_message(
+                "This command can only be used inside a server.", ephemeral=True
+            )
+            return
+
+        try:
+            dt_manila = parse_manila_datetime(start_date, time_str)
+        except ValueError as exc:
+            await interaction.response.send_message(
+                f"Invalid date/time: {exc}", ephemeral=True
+            )
+            return
+
+        now = now_manila()
+        while dt_manila <= now:
+            dt_manila = advance_recurring_datetime(dt_manila, frequency.value)
+
+        target_channel_id = channel.id if channel else interaction.channel_id
+        meeting_id = db.create_meeting(
+            guild_id=interaction.guild_id,
+            channel_id=target_channel_id,
+            title=title.strip(),
+            notes=notes.strip(),
+            meeting_type="recurring",
+            recurrence_rule=frequency.value,
+            next_run_at_utc=to_utc_iso(dt_manila),
+            created_by=interaction.user.id,
+        )
+
+        unix_ts = int(dt_manila.timestamp())
+        await interaction.response.send_message(
+            f"✅ Scheduled **{frequency.name.lower()}** meeting **`#{meeting_id}`**: **{title}**\n"
+            f"📅 Next: `{dt_manila.strftime('%Y-%m-%d %I:%M %p')} PHT` (<t:{unix_ts}:R>) in <#{target_channel_id}>\n"
+            "I'll ping `@everyone` at **8:00 AM PHT** on meeting days and **5 minutes before** start."
+        )
+
+    @app_commands.command(name="list", description="List all active meetings.")
+    async def list_meetings(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild_id:
+            await interaction.response.send_message(
+                "This command can only be used inside a server.", ephemeral=True
+            )
+            return
+
+        rows = db.list_active_meetings(interaction.guild_id)
+        if not rows:
+            await interaction.response.send_message(
+                "No active meetings scheduled.", ephemeral=True
+            )
+            return
+
+        lines = ["📅 **Active Meetings (Asia/Manila)**"]
+        for m in rows:
+            dt_manila = from_utc_iso_to_manila(m["next_run_at"])
+            freq = (
+                f"recurring: {m['recurrence_rule']}"
+                if m["meeting_type"] == "recurring"
+                else "one-off"
+            )
+            lines.append(
+                f"• **`#{m['id']}`** **{m['title']}** ({freq}) — "
+                f"`{dt_manila.strftime('%Y-%m-%d %I:%M %p')} PHT` in <#{m['channel_id']}>"
+            )
+        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+    @app_commands.command(
+        name="stop", description="Stop/cancel a one-off or recurring meeting."
+    )
+    @app_commands.describe(meeting_id="ID of the meeting to stop")
+    async def stop_meeting(
+        self, interaction: discord.Interaction, meeting_id: int
+    ) -> None:
+        if not interaction.guild_id:
+            await interaction.response.send_message(
+                "This command can only be used inside a server.", ephemeral=True
+            )
+            return
+
+        stopped = db.stop_meeting(interaction.guild_id, meeting_id)
+        if stopped:
+            await interaction.response.send_message(
+                f"🛑 Stopped meeting **`#{meeting_id}`**."
+            )
+        else:
+            await interaction.response.send_message(
+                f"Meeting `#{meeting_id}` was not found or is already stopped.",
+                ephemeral=True,
+            )
+
+    @stop_meeting.autocomplete("meeting_id")
+    async def stop_meeting_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[int]]:
+        if not interaction.guild_id:
+            return []
+        rows = db.list_active_meetings(interaction.guild_id)
+        choices: list[app_commands.Choice[int]] = []
+        for m in rows:
+            dt_manila = from_utc_iso_to_manila(m["next_run_at"])
+            label = f"#{m['id']} {m['title']} ({dt_manila.strftime('%m/%d %H:%M')})"
+            if current.lower() in label.lower():
+                choices.append(app_commands.Choice(name=label[:100], value=m["id"]))
+        return choices[:25]
+
+
+# ======================================================================
+# /task commands (designed for per-person threads)
+# ======================================================================
+class TaskGroup(app_commands.Group):
+    def __init__(self) -> None:
+        super().__init__(
+            name="task",
+            description="Manage the colored-square task list in this thread.",
+        )
+
+    @app_commands.command(
+        name="init",
+        description="Start or refresh the task list message in this thread.",
+    )
+    @app_commands.describe(owner="Team member who owns this thread's tasks")
+    async def init_list(
+        self,
+        interaction: discord.Interaction,
+        owner: Optional[discord.Member] = None,
+    ) -> None:
+        if not interaction.guild_id or not interaction.channel_id:
+            await interaction.response.send_message(
+                "This command can only be used inside a server.", ephemeral=True
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        owner_id = owner.id if owner else interaction.user.id
+        db.get_or_create_task_list(
+            guild_id=interaction.guild_id,
+            channel_id=interaction.channel_id,
+            owner_user_id=owner_id,
+        )
+        await sync_or_post_task_list_message(bot, interaction.channel_id)
+        await interaction.followup.send(
+            f"✅ Task list ready for <@{owner_id}> in this thread.", ephemeral=True
+        )
+
+    @app_commands.command(
+        name="add",
+        description="Add a task to this thread's task list (updates instantly).",
+    )
+    @app_commands.describe(
+        title="Task description",
+        deadline="Optional deadline in YYYY-MM-DD (Asia/Manila)",
+        status="Initial status",
+        owner="Owner (only needed if initializing this thread for the first time)",
+    )
+    @app_commands.choices(
+        status=[
+            app_commands.Choice(name="To Do (🟦)", value="todo"),
+            app_commands.Choice(name="In Progress (🟨)", value="in_progress"),
+            app_commands.Choice(name="Done (🟩)", value="done"),
+        ]
+    )
+    async def add_task(
+        self,
+        interaction: discord.Interaction,
+        title: str,
+        deadline: Optional[str] = None,
+        status: Optional[app_commands.Choice[str]] = None,
+        owner: Optional[discord.Member] = None,
+    ) -> None:
+        if not interaction.guild_id or not interaction.channel_id:
+            await interaction.response.send_message(
+                "This command can only be used inside a server.", ephemeral=True
+            )
+            return
+
+        iso_deadline: Optional[str] = None
+        if deadline:
+            try:
+                iso_deadline = parse_deadline_date(deadline)
+            except ValueError:
+                await interaction.response.send_message(
+                    "Invalid deadline format. Use `YYYY-MM-DD` (e.g. `2026-12-30`).",
+                    ephemeral=True,
+                )
+                return
+
+        await interaction.response.defer(ephemeral=True)
+        task_list = db.get_or_create_task_list(
+            guild_id=interaction.guild_id,
+            channel_id=interaction.channel_id,
+            owner_user_id=owner.id if owner else interaction.user.id,
+        )
+        task_id = db.add_task(
+            task_list_id=task_list["id"],
+            title=title.strip(),
+            deadline=iso_deadline,
+            status=status.value if status else "todo",
+        )
+        await sync_or_post_task_list_message(bot, interaction.channel_id)
+        await interaction.followup.send(
+            f"✅ Added task `[#{task_id}]`: **{title}**"
+            + (f" (due `{iso_deadline}`)" if iso_deadline else ""),
+            ephemeral=True,
+        )
+
+    @app_commands.command(
+        name="edit",
+        description="Edit a task in this thread (updates instantly).",
+    )
+    @app_commands.describe(
+        task_id="Task ID to edit",
+        title="New task title",
+        deadline="New deadline YYYY-MM-DD, or 'none' to clear",
+        status="New status",
+    )
+    @app_commands.choices(
+        status=[
+            app_commands.Choice(name="To Do (🟦)", value="todo"),
+            app_commands.Choice(name="In Progress (🟨)", value="in_progress"),
+            app_commands.Choice(name="Done (🟩)", value="done"),
+        ]
+    )
+    async def edit_task(
+        self,
+        interaction: discord.Interaction,
+        task_id: int,
+        title: Optional[str] = None,
+        deadline: Optional[str] = None,
+        status: Optional[app_commands.Choice[str]] = None,
+    ) -> None:
+        if not interaction.channel_id:
+            return
+        task_list = db.get_task_list_by_channel(interaction.channel_id)
+        if not task_list:
+            await interaction.response.send_message(
+                "No task list found in this thread. Use `/task init` or `/task add` first.",
+                ephemeral=True,
+            )
+            return
+
+        task = db.get_task(task_id)
+        if not task or task["task_list_id"] != task_list["id"]:
+            await interaction.response.send_message(
+                f"Task `#{task_id}` not found in this thread.", ephemeral=True
+            )
+            return
+
+        clear_deadline = False
+        iso_deadline: Optional[str] = None
+        if deadline is not None:
+            if deadline.strip().lower() in ("none", "clear", "-"):
+                clear_deadline = True
+            else:
+                try:
+                    iso_deadline = parse_deadline_date(deadline)
+                except ValueError:
+                    await interaction.response.send_message(
+                        "Invalid deadline. Use `YYYY-MM-DD` or `none`.", ephemeral=True
+                    )
+                    return
+
+        await interaction.response.defer(ephemeral=True)
+        db.update_task(
+            task_id,
+            title=title.strip() if title else None,
+            deadline=iso_deadline,
+            clear_deadline=clear_deadline,
+            status=status.value if status else None,
+        )
+        await sync_or_post_task_list_message(bot, interaction.channel_id)
+        await interaction.followup.send(
+            f"✏️ Updated task `[#{task_id}]`.", ephemeral=True
+        )
+
+    @app_commands.command(
+        name="done",
+        description="Mark a task as done (🟩) and update the list instantly.",
+    )
+    @app_commands.describe(task_id="Task ID to mark as done")
+    async def mark_done(self, interaction: discord.Interaction, task_id: int) -> None:
+        if not interaction.channel_id:
+            return
+        task_list = db.get_task_list_by_channel(interaction.channel_id)
+        if not task_list:
+            await interaction.response.send_message(
+                "No task list found in this thread.", ephemeral=True
+            )
+            return
+
+        task = db.get_task(task_id)
+        if not task or task["task_list_id"] != task_list["id"]:
+            await interaction.response.send_message(
+                f"Task `#{task_id}` not found in this thread.", ephemeral=True
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        db.update_task(task_id, status="done")
+        await sync_or_post_task_list_message(bot, interaction.channel_id)
+        await interaction.followup.send(
+            f"🟩 Marked task `[#{task_id}]` as done!", ephemeral=True
+        )
+
+    @app_commands.command(
+        name="remove",
+        description="Delete a task from this thread's task list.",
+    )
+    @app_commands.describe(task_id="Task ID to remove")
+    async def remove_task(
+        self, interaction: discord.Interaction, task_id: int
+    ) -> None:
+        if not interaction.channel_id:
+            return
+        task_list = db.get_task_list_by_channel(interaction.channel_id)
+        if not task_list:
+            await interaction.response.send_message(
+                "No task list found in this thread.", ephemeral=True
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        deleted = db.delete_task(task_id, task_list["id"])
+        if not deleted:
+            await interaction.followup.send(
+                f"Task `#{task_id}` not found in this thread.", ephemeral=True
+            )
+            return
+        await sync_or_post_task_list_message(bot, interaction.channel_id)
+        await interaction.followup.send(
+            f"🗑️ Removed task `[#{task_id}]`.", ephemeral=True
+        )
+
+    @app_commands.command(
+        name="bump",
+        description="Repost the task list so it appears as the latest message in this thread.",
+    )
+    async def bump_list(self, interaction: discord.Interaction) -> None:
+        if not interaction.channel_id:
+            return
+        task_list = db.get_task_list_by_channel(interaction.channel_id)
+        if not task_list:
+            await interaction.response.send_message(
+                "No task list found in this thread. Use `/task init` first.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        await sync_or_post_task_list_message(bot, interaction.channel_id, bump=True)
+        await interaction.followup.send(
+            "📌 Bumped the task list to the bottom of the thread.", ephemeral=True
+        )
+
+    @app_commands.command(
+        name="link_message",
+        description="Link one of your own messages in this thread so editing it syncs the task list.",
+    )
+    @app_commands.describe(message_id="Discord Message ID of your task message")
+    async def link_message(
+        self, interaction: discord.Interaction, message_id: str
+    ) -> None:
+        if not interaction.guild_id or not interaction.channel_id:
+            return
+        try:
+            msg_id_int = int(message_id.strip())
+        except ValueError:
+            await interaction.response.send_message(
+                "Please provide a valid numeric Discord message ID.", ephemeral=True
+            )
+            return
+
+        channel = await fetch_messageable(bot, interaction.channel_id)
+        if channel is None:
+            await interaction.response.send_message(
+                "Could not access this thread/channel.", ephemeral=True
+            )
+            return
+
+        try:
+            msg = await channel.fetch_message(msg_id_int)
+        except discord.DiscordException:
+            await interaction.response.send_message(
+                "Could not find that message ID in this thread.", ephemeral=True
+            )
+            return
+
+        parsed = parse_user_task_message(msg.content)
+        if not parsed:
+            await interaction.response.send_message(
+                "No task lines detected in that message. Start lines with `🟦`, `🟨`, `🟩`, or `- [ ]`.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        task_list = db.get_or_create_task_list(
+            guild_id=interaction.guild_id,
+            channel_id=interaction.channel_id,
+            owner_user_id=msg.author.id,
+        )
+        db.link_user_message(task_list["id"], msg.id)
+        db.sync_tasks_from_parsed(task_list["id"], parsed)
+        await sync_or_post_task_list_message(bot, interaction.channel_id)
+        await interaction.followup.send(
+            f"🔗 Linked message `{msg.id}` ({len(parsed)} tasks synced).", ephemeral=True
+        )
+
+    @app_commands.command(
+        name="sync",
+        description="Manually refresh this thread's task list colors and linked message.",
+    )
+    async def sync_now(self, interaction: discord.Interaction) -> None:
+        if not interaction.channel_id:
+            return
+        task_list = db.get_task_list_by_channel(interaction.channel_id)
+        if not task_list:
+            await interaction.response.send_message(
+                "No task list found in this thread.", ephemeral=True
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        if task_list.get("linked_user_message_id"):
+            channel = await fetch_messageable(bot, interaction.channel_id)
+            if channel:
+                try:
+                    msg = await channel.fetch_message(task_list["linked_user_message_id"])
+                    parsed = parse_user_task_message(msg.content)
+                    if parsed:
+                        db.sync_tasks_from_parsed(task_list["id"], parsed)
+                except discord.DiscordException:
+                    pass
+        await sync_or_post_task_list_message(bot, interaction.channel_id)
+        await interaction.followup.send("🔄 Task list synced!", ephemeral=True)
+
+    @edit_task.autocomplete("task_id")
+    @mark_done.autocomplete("task_id")
+    @remove_task.autocomplete("task_id")
+    async def task_id_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[int]]:
+        if not interaction.channel_id:
+            return []
+        task_list = db.get_task_list_by_channel(interaction.channel_id)
+        if not task_list:
+            return []
+        tasks_rows = db.get_tasks_for_list(task_list["id"])
+        choices: list[app_commands.Choice[int]] = []
+        for t in tasks_rows:
+            label = f"#{t['id']} {t['title']}"
+            if t.get("deadline"):
+                label += f" ({t['deadline']})"
+            if current.lower() in label.lower():
+                choices.append(app_commands.Choice(name=label[:100], value=t["id"]))
+        return choices[:25]
+
+
+# ======================================================================
+# Background Schedulers
+# ======================================================================
+@tasks.loop(seconds=30)
+async def meeting_scheduler_loop() -> None:
+    now = now_manila()
+    today_str = now.date().isoformat()
+    meetings = db.list_active_meetings()
+
+    for m in meetings:
+        meeting_dt = from_utc_iso_to_manila(m["next_run_at"])
+        channel = await fetch_messageable(bot, m["channel_id"])
+
+        # 1. Morning ping around 8:00 AM PHT on the day of the meeting
+        if (
+            meeting_dt.date() == now.date()
+            and now.time() >= time(8, 0)
+            and now < meeting_dt
+            and m.get("morning_ping_date") != today_str
+        ):
+            if channel:
+                unix_ts = int(meeting_dt.timestamp())
+                notes_line = f"\n📝 {m['notes']}" if m.get("notes") else ""
+                await channel.send(
+                    f"@everyone 📅 **Meeting Today:** **{m['title']}**\n"
+                    f"🕒 `{meeting_dt.strftime('%Y-%m-%d %I:%M %p')} PHT` (<t:{unix_ts}:R>){notes_line}"
+                )
+            db.mark_meeting_morning_ping(m["id"], today_str)
+
+        # 2. Five-minute warning ping
+        seconds_left = (meeting_dt - now).total_seconds()
+        if 0 <= seconds_left <= 300 and m.get("five_min_ping_at") != m["next_run_at"]:
+            if channel:
+                notes_line = f"\n📝 {m['notes']}" if m.get("notes") else ""
+                await channel.send(
+                    f"@everyone ⏰ **Starting in 5 minutes:** **{m['title']}**! Please start joining.{notes_line}"
+                )
+            db.mark_meeting_five_min_ping(m["id"], m["next_run_at"])
+
+        # 3. Advance recurring meeting or deactivate one-off once past start time
+        if now > meeting_dt:
+            if m["meeting_type"] == "once":
+                db.advance_or_deactivate_meeting(m["id"], None)
+            else:
+                next_dt = meeting_dt
+                while next_dt <= now:
+                    next_dt = advance_recurring_datetime(next_dt, m["recurrence_rule"])
+                db.advance_or_deactivate_meeting(m["id"], to_utc_iso(next_dt))
+
+
+@tasks.loop(minutes=5)
+async def task_deadline_ping_loop() -> None:
+    now = now_manila()
+    if now.time() < time(8, 0):
+        return
+
+    today = now.date()
+    due_tasks = db.get_due_tasks_for_reminders()
+
+    # Group pings by (channel_id, owner_user_id, kind) to avoid noisy multi-messages
+    grouped_3d: dict[tuple[int, int], list[dict]] = {}
+    grouped_0d: dict[tuple[int, int], list[dict]] = {}
+
+    for t in due_tasks:
+        from datetime import date as _date
+
+        due_date = _date.fromisoformat(t["deadline"])
+        days_left = (due_date - today).days
+        key = (t["channel_id"], t["owner_user_id"])
+
+        if days_left == 3 and not t["ping_3d_sent"]:
+            grouped_3d.setdefault(key, []).append(t)
+        elif days_left == 0 and not t["ping_0d_sent"]:
+            grouped_0d.setdefault(key, []).append(t)
+
+    for (channel_id, owner_id), items in grouped_3d.items():
+        channel = await fetch_messageable(bot, channel_id)
+        if channel:
+            bullets = "\n".join(
+                f"• `[#{i['id']}]` **{i['title']}** (due `{i['deadline']}`)"
+                for i in items
+            )
+            await channel.send(
+                f"⏳ <@{owner_id}>, reminder — these task(s) are due in **3 days**. Please complete them:\n{bullets}"
+            )
+        for i in items:
+            db.mark_task_ping_sent(i["id"], "3d")
+
+    for (channel_id, owner_id), items in grouped_0d.items():
+        channel = await fetch_messageable(bot, channel_id)
+        if channel:
+            bullets = "\n".join(
+                f"• `[#{i['id']}]` **{i['title']}** (due today `{i['deadline']}`)"
+                for i in items
+            )
+            await channel.send(
+                f"🚨 <@{owner_id}>, these task(s) are **due today**:\n{bullets}"
+            )
+        for i in items:
+            db.mark_task_ping_sent(i["id"], "0d")
+
+
+@tasks.loop(minutes=30)
+async def task_list_refresh_loop() -> None:
+    """Every 30 minutes, sync any linked user-edited messages and refresh square colors."""
+    for tl in db.get_all_task_lists():
+        if tl.get("linked_user_message_id"):
+            channel = await fetch_messageable(bot, tl["channel_id"])
+            if channel:
+                try:
+                    msg = await channel.fetch_message(tl["linked_user_message_id"])
+                    parsed = parse_user_task_message(msg.content)
+                    if parsed:
+                        db.sync_tasks_from_parsed(tl["id"], parsed)
+                except discord.DiscordException:
+                    pass
+        await sync_or_post_task_list_message(bot, tl["channel_id"])
+
+
+@meeting_scheduler_loop.before_loop
+@task_deadline_ping_loop.before_loop
+@task_list_refresh_loop.before_loop
+async def _wait_until_ready() -> None:
+    await bot.wait_until_ready()
+
+
+def main() -> None:
+    token = os.getenv("DISCORD_TOKEN")
+    if not token:
+        raise RuntimeError(
+            "DISCORD_TOKEN is not set. Add it to .env or environment variables."
+        )
+    bot.run(token)
+
+
+if __name__ == "__main__":
+    main()

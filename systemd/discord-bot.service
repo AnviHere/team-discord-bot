@@ -1,0 +1,15 @@
+[Unit]
+Description=Team Task and Meeting Discord Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/team-discord-bot
+ExecStart=/home/ubuntu/team-discord-bot/venv/bin/python /home/ubuntu/team-discord-bot/bot.py
+Restart=always
+RestartSec=10
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
