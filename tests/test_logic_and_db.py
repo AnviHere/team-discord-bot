@@ -82,6 +82,7 @@ class LogicTests(unittest.TestCase):
         self.assertIn("<@123456>", msg)
         self.assertIn(f"{SQUARE_DUE_SOON} `[#1]` Fix auth — due `12/26/26`", msg)
         self.assertIn(f"{SQUARE_DONE} `[#2]` ~~Ship v1~~ — due `12/21/26`", msg)
+        self.assertNotIn("30 min", msg)
 
     def test_parse_batch_task_lines(self) -> None:
         raw = """

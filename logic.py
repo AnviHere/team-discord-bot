@@ -178,7 +178,7 @@ def render_task_list_message(
     ]
 
     if not tasks:
-        lines.append("_No tasks yet. Use `/task add` or `/task batch_add` to add tasks!_")
+        lines.append("_No tasks yet. Use `/task add` or click **Add** below!_")
     else:
         for task in tasks:
             square = compute_task_square(
@@ -196,10 +196,6 @@ def render_task_list_message(
             )
             lines.append(f"{square} `[#{task['id']}]` {title}{deadline_part}")
 
-    lines.append("")
-    lines.append(
-        "_Updated automatically every 30 min • Instant via `/task` commands_"
-    )
     return "\n".join(lines)
 
 
