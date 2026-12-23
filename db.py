@@ -42,6 +42,7 @@ class Database:
                     morning_ping_date TEXT,
                     five_min_ping_at TEXT,
                     active INTEGER NOT NULL DEFAULT 1,
+                    mention_role_ids TEXT DEFAULT '',
                     created_by INTEGER NOT NULL,
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
@@ -99,6 +100,14 @@ class Database:
                     ALTER TABLE tasks_migrated RENAME TO tasks;
                     """
                 )
+            meeting_cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(meetings)").fetchall()
+            }
+            if "mention_role_ids" not in meeting_cols:
+                conn.execute(
+                    "ALTER TABLE meetings ADD COLUMN mention_role_ids TEXT DEFAULT ''"
+                )
 
     # ------------------------------------------------------------------
     # Meetings
@@ -114,15 +123,16 @@ class Database:
         recurrence_rule: Optional[str],
         next_run_at_utc: str,
         created_by: int,
+        mention_role_ids: str = "",
     ) -> int:
         with self.connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO meetings (
                     guild_id, channel_id, title, notes, meeting_type,
-                    recurrence_rule, next_run_at, created_by
+                    recurrence_rule, next_run_at, created_by, mention_role_ids
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     guild_id,
@@ -133,6 +143,7 @@ class Database:
                     recurrence_rule,
                     next_run_at_utc,
                     created_by,
+                    mention_role_ids,
                 ),
             )
             return int(cur.lastrowid)

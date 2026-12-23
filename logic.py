@@ -131,6 +131,23 @@ def from_utc_iso_to_manila(iso_str: str) -> datetime:
     return datetime.fromisoformat(iso_str).astimezone(MANILA_TZ)
 
 
+def format_role_mentions(mention_role_ids: Optional[str], guild_id: int) -> str:
+    """Format comma-separated role IDs into Discord mention strings."""
+    if not mention_role_ids:
+        return "@everyone"
+    parts: list[str] = []
+    for raw in mention_role_ids.split(","):
+        raw = raw.strip()
+        if not raw:
+            continue
+        rid = int(raw)
+        if rid == guild_id:
+            parts.append("@everyone")
+        else:
+            parts.append(f"<@&{rid}>")
+    return " ".join(parts) if parts else "@everyone"
+
+
 def advance_recurring_datetime(dt_manila: datetime, frequency: str) -> datetime:
     """Advance an Asia/Manila datetime by one recurrence interval."""
     if frequency == "daily":

@@ -17,6 +17,7 @@ from logic import (
     advance_recurring_datetime,
     compute_task_square,
     format_display_date,
+    format_role_mentions,
     now_manila,
     parse_batch_task_lines,
     parse_deadline_date,
@@ -59,6 +60,12 @@ class LogicTests(unittest.TestCase):
         feb = advance_recurring_datetime(jan31, "monthly")
         self.assertEqual(feb.date(), date(2026, 2, 28))
         self.assertEqual(feb.hour, 9)
+
+    def test_format_role_mentions(self) -> None:
+        self.assertEqual(format_role_mentions("", 999), "@everyone")
+        self.assertEqual(format_role_mentions("999", 999), "@everyone")
+        self.assertEqual(format_role_mentions("111,222", 999), "<@&111> <@&222>")
+        self.assertEqual(format_role_mentions("999,111", 999), "@everyone <@&111>")
 
     def test_compute_task_square_rules(self) -> None:
         today = date(2026, 12, 23)

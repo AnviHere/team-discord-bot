@@ -16,6 +16,7 @@ from logic import (
     MANILA_TZ,
     advance_recurring_datetime,
     format_display_date,
+    format_role_mentions,
     from_utc_iso_to_manila,
     now_manila,
     parse_batch_task_lines,
@@ -173,6 +174,7 @@ class MeetingGroup(app_commands.Group):
         date="Date in MM/DD or MM/DD/YY (year optional, e.g. 12/28 or 01/05/27)",
         time_str="24-hour time in HH:MM PHT (e.g. 14:30)",
         channel="Channel to post reminders in (defaults to current channel)",
+        ping_role="Role to ping (defaults to @everyone; use /meeting panel for multiple roles)",
         notes="Optional agenda or meeting link",
     )
     async def add_once(
@@ -182,6 +184,7 @@ class MeetingGroup(app_commands.Group):
         date: str,
         time_str: str,
         channel: Optional[discord.TextChannel] = None,
+        ping_role: Optional[discord.Role] = None,
         notes: str = "",
     ) -> None:
         if not interaction.guild_id or not interaction.channel_id:
@@ -206,6 +209,8 @@ class MeetingGroup(app_commands.Group):
             return
 
         target_channel_id = channel.id if channel else interaction.channel_id
+        role_ids_str = str(ping_role.id) if ping_role else ""
+        mentions = format_role_mentions(role_ids_str, interaction.guild_id)
         meeting_id = db.create_meeting(
             guild_id=interaction.guild_id,
             channel_id=target_channel_id,
@@ -215,13 +220,14 @@ class MeetingGroup(app_commands.Group):
             recurrence_rule=None,
             next_run_at_utc=to_utc_iso(dt_manila),
             created_by=interaction.user.id,
+            mention_role_ids=role_ids_str,
         )
 
         unix_ts = int(dt_manila.timestamp())
         await interaction.response.send_message(
             f"✅ Scheduled one-off meeting **`#{meeting_id}`**: **{title}**\n"
             f"📅 `{dt_manila.strftime('%m/%d/%y %I:%M %p')} PHT` (<t:{unix_ts}:R>) in <#{target_channel_id}>\n"
-            "I'll ping `@everyone` at **8:00 AM PHT** on that day and **5 minutes before** it starts."
+            f"🔔 Will ping {mentions} at **8:00 AM PHT** on that day and **5 minutes before** it starts."
         )
 
     @app_commands.command(
@@ -234,6 +240,7 @@ class MeetingGroup(app_commands.Group):
         time_str="24-hour time in HH:MM PHT (e.g. 09:30)",
         frequency="How often the meeting repeats",
         channel="Channel to post reminders in (defaults to current channel)",
+        ping_role="Role to ping (defaults to @everyone; use /meeting panel for multiple roles)",
         notes="Optional agenda or meeting link",
     )
     @app_commands.choices(
@@ -252,6 +259,7 @@ class MeetingGroup(app_commands.Group):
         time_str: str,
         frequency: app_commands.Choice[str],
         channel: Optional[discord.TextChannel] = None,
+        ping_role: Optional[discord.Role] = None,
         notes: str = "",
     ) -> None:
         if not interaction.guild_id or not interaction.channel_id:
@@ -273,6 +281,8 @@ class MeetingGroup(app_commands.Group):
             dt_manila = advance_recurring_datetime(dt_manila, frequency.value)
 
         target_channel_id = channel.id if channel else interaction.channel_id
+        role_ids_str = str(ping_role.id) if ping_role else ""
+        mentions = format_role_mentions(role_ids_str, interaction.guild_id)
         meeting_id = db.create_meeting(
             guild_id=interaction.guild_id,
             channel_id=target_channel_id,
@@ -282,13 +292,14 @@ class MeetingGroup(app_commands.Group):
             recurrence_rule=frequency.value,
             next_run_at_utc=to_utc_iso(dt_manila),
             created_by=interaction.user.id,
+            mention_role_ids=role_ids_str,
         )
 
         unix_ts = int(dt_manila.timestamp())
         await interaction.response.send_message(
             f"✅ Scheduled **{frequency.name.lower()}** meeting **`#{meeting_id}`**: **{title}**\n"
             f"📅 Next: `{dt_manila.strftime('%m/%d/%y %I:%M %p')} PHT` (<t:{unix_ts}:R>) in <#{target_channel_id}>\n"
-            "I'll ping `@everyone` at **8:00 AM PHT** on meeting days and **5 minutes before** start."
+            f"🔔 Will ping {mentions} at **8:00 AM PHT** on meeting days and **5 minutes before** start."
         )
 
     @app_commands.command(name="list", description="List all active meetings.")
@@ -314,9 +325,10 @@ class MeetingGroup(app_commands.Group):
                 if m["meeting_type"] == "recurring"
                 else "one-off"
             )
+            mentions = format_role_mentions(m.get("mention_role_ids"), m["guild_id"])
             lines.append(
                 f"• **`#{m['id']}`** **{m['title']}** ({freq}) — "
-                f"`{dt_manila.strftime('%m/%d/%y %I:%M %p')} PHT` in <#{m['channel_id']}>"
+                f"`{dt_manila.strftime('%m/%d/%y %I:%M %p')} PHT` in <#{m['channel_id']}> • pings {mentions}"
             )
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
@@ -373,10 +385,10 @@ class MeetingGroup(app_commands.Group):
         content = (
             "📅 **Team Meeting Reminders (Asia/Manila)**\n"
             "Use the buttons below to schedule or stop meetings for this channel:\n"
-            "• **One-Time Meeting** — Schedule a single meeting\n"
-            "• **Recurring Meeting** — Schedule daily, weekly, biweekly, or monthly meetings\n"
+            "• **One-Time Meeting** — Pick roles to ping & schedule a single meeting\n"
+            "• **Recurring Meeting** — Pick frequency & roles for daily/weekly/biweekly/monthly meetings\n"
             "• **Stop / Cancel** — Cancel any active one-time or recurring meeting\n\n"
-            "_Reminders ping `@everyone` at **8:00 AM PHT** on meeting day and **5 minutes before** start._"
+            "_Reminders ping the chosen role(s) at **8:00 AM PHT** on meeting day and **5 minutes before** start._"
         )
         await interaction.response.send_message(content, view=MeetingPanelView())
 
@@ -407,10 +419,13 @@ class OneTimeMeetingModal(discord.ui.Modal, title="Schedule One-Time Meeting"):
         max_length=300,
     )
 
-    def __init__(self, guild_id: int, channel_id: int) -> None:
+    def __init__(
+        self, guild_id: int, channel_id: int, mention_role_ids: str
+    ) -> None:
         super().__init__()
         self.guild_id = guild_id
         self.channel_id = channel_id
+        self.mention_role_ids = mention_role_ids
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         try:
@@ -440,12 +455,38 @@ class OneTimeMeetingModal(discord.ui.Modal, title="Schedule One-Time Meeting"):
             recurrence_rule=None,
             next_run_at_utc=to_utc_iso(dt_manila),
             created_by=interaction.user.id,
+            mention_role_ids=self.mention_role_ids,
         )
         unix_ts = int(dt_manila.timestamp())
+        mentions = format_role_mentions(self.mention_role_ids, self.guild_id)
         await interaction.response.send_message(
             f"✅ Scheduled one-off meeting **`#{meeting_id}`**: **{title}**\n"
-            f"📅 `{dt_manila.strftime('%m/%d/%y %I:%M %p')} PHT` (<t:{unix_ts}:R>) in <#{self.channel_id}>"
+            f"📅 `{dt_manila.strftime('%m/%d/%y %I:%M %p')} PHT` (<t:{unix_ts}:R>) in <#{self.channel_id}>\n"
+            f"🔔 Will ping {mentions}"
         )
+
+
+class OneTimeRoleSelect(discord.ui.RoleSelect):
+    def __init__(self, guild_id: int, channel_id: int) -> None:
+        self.guild_id = guild_id
+        self.channel_id = channel_id
+        super().__init__(
+            placeholder="Select 1 or more roles to ping (including @everyone)...",
+            min_values=1,
+            max_values=10,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        role_ids_str = ",".join(str(r.id) for r in self.values)
+        await interaction.response.send_modal(
+            OneTimeMeetingModal(self.guild_id, self.channel_id, role_ids_str)
+        )
+
+
+class OneTimeRoleView(discord.ui.View):
+    def __init__(self, guild_id: int, channel_id: int) -> None:
+        super().__init__(timeout=180)
+        self.add_item(OneTimeRoleSelect(guild_id, channel_id))
 
 
 class RecurringMeetingModal(discord.ui.Modal, title="Schedule Recurring Meeting"):
@@ -474,11 +515,18 @@ class RecurringMeetingModal(discord.ui.Modal, title="Schedule Recurring Meeting"
         max_length=300,
     )
 
-    def __init__(self, guild_id: int, channel_id: int, frequency: str) -> None:
+    def __init__(
+        self,
+        guild_id: int,
+        channel_id: int,
+        frequency: str,
+        mention_role_ids: str,
+    ) -> None:
         super().__init__()
         self.guild_id = guild_id
         self.channel_id = channel_id
         self.frequency = frequency
+        self.mention_role_ids = mention_role_ids
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         try:
@@ -506,18 +554,19 @@ class RecurringMeetingModal(discord.ui.Modal, title="Schedule Recurring Meeting"
             recurrence_rule=self.frequency,
             next_run_at_utc=to_utc_iso(dt_manila),
             created_by=interaction.user.id,
+            mention_role_ids=self.mention_role_ids,
         )
         unix_ts = int(dt_manila.timestamp())
+        mentions = format_role_mentions(self.mention_role_ids, self.guild_id)
         await interaction.response.send_message(
             f"✅ Scheduled **{self.frequency}** meeting **`#{meeting_id}`**: **{title}**\n"
-            f"📅 Next: `{dt_manila.strftime('%m/%d/%y %I:%M %p')} PHT` (<t:{unix_ts}:R>) in <#{self.channel_id}>"
+            f"📅 Next: `{dt_manila.strftime('%m/%d/%y %I:%M %p')} PHT` (<t:{unix_ts}:R>) in <#{self.channel_id}>\n"
+            f"🔔 Will ping {mentions}"
         )
 
 
 class RecurringFrequencySelect(discord.ui.Select):
-    def __init__(self, guild_id: int, channel_id: int) -> None:
-        self.guild_id = guild_id
-        self.channel_id = channel_id
+    def __init__(self) -> None:
         options = [
             discord.SelectOption(label="Daily", value="daily", emoji="📆"),
             discord.SelectOption(label="Weekly", value="weekly", emoji="🗓️"),
@@ -527,24 +576,71 @@ class RecurringFrequencySelect(discord.ui.Select):
             discord.SelectOption(label="Monthly", value="monthly", emoji="📅"),
         ]
         super().__init__(
-            placeholder="Choose how often the meeting repeats...",
+            placeholder="1. Choose how often the meeting repeats...",
             min_values=1,
             max_values=1,
             options=options,
+            row=0,
         )
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(
-            RecurringMeetingModal(
-                self.guild_id, self.channel_id, frequency=self.values[0]
-            )
+        assert isinstance(self.view, RecurringSetupView)
+        self.view.frequency = self.values[0]
+        await interaction.response.defer()
+
+
+class RecurringRoleSelect(discord.ui.RoleSelect):
+    def __init__(self) -> None:
+        super().__init__(
+            placeholder="2. Choose 1 or more roles to ping...",
+            min_values=1,
+            max_values=10,
+            row=1,
         )
 
+    async def callback(self, interaction: discord.Interaction) -> None:
+        assert isinstance(self.view, RecurringSetupView)
+        self.view.mention_role_ids = ",".join(str(r.id) for r in self.values)
+        await interaction.response.defer()
 
-class RecurringFrequencyView(discord.ui.View):
+
+class RecurringSetupView(discord.ui.View):
     def __init__(self, guild_id: int, channel_id: int) -> None:
         super().__init__(timeout=180)
-        self.add_item(RecurringFrequencySelect(guild_id, channel_id))
+        self.guild_id = guild_id
+        self.channel_id = channel_id
+        self.frequency: Optional[str] = None
+        self.mention_role_ids: Optional[str] = None
+        self.add_item(RecurringFrequencySelect())
+        self.add_item(RecurringRoleSelect())
+
+    @discord.ui.button(
+        label="Continue",
+        emoji="➡️",
+        style=discord.ButtonStyle.primary,
+        row=2,
+    )
+    async def continue_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not self.frequency:
+            await interaction.response.send_message(
+                "Please choose a meeting frequency in step 1 first.", ephemeral=True
+            )
+            return
+        if not self.mention_role_ids:
+            await interaction.response.send_message(
+                "Please choose at least 1 role to ping in step 2 first.", ephemeral=True
+            )
+            return
+        await interaction.response.send_modal(
+            RecurringMeetingModal(
+                self.guild_id,
+                self.channel_id,
+                frequency=self.frequency,
+                mention_role_ids=self.mention_role_ids,
+            )
+        )
 
 
 class StopMeetingSelect(discord.ui.Select):
@@ -605,8 +701,10 @@ class MeetingPanelView(discord.ui.View):
     ) -> None:
         if not interaction.guild_id or not interaction.channel_id:
             return
-        await interaction.response.send_modal(
-            OneTimeMeetingModal(interaction.guild_id, interaction.channel_id)
+        await interaction.response.send_message(
+            "Select the role(s) to ping for this meeting:",
+            view=OneTimeRoleView(interaction.guild_id, interaction.channel_id),
+            ephemeral=True,
         )
 
     @discord.ui.button(
@@ -621,8 +719,8 @@ class MeetingPanelView(discord.ui.View):
         if not interaction.guild_id or not interaction.channel_id:
             return
         await interaction.response.send_message(
-            "Select the meeting frequency:",
-            view=RecurringFrequencyView(interaction.guild_id, interaction.channel_id),
+            "Choose the frequency and role(s) to ping, then click **Continue**:",
+            view=RecurringSetupView(interaction.guild_id, interaction.channel_id),
             ephemeral=True,
         )
 
@@ -1311,6 +1409,7 @@ async def meeting_scheduler_loop() -> None:
     for m in meetings:
         meeting_dt = from_utc_iso_to_manila(m["next_run_at"])
         channel = await fetch_messageable(bot, m["channel_id"])
+        mentions = format_role_mentions(m.get("mention_role_ids"), m["guild_id"])
 
         # 1. Morning ping around 8:00 AM PHT on the day of the meeting
         if (
@@ -1323,7 +1422,7 @@ async def meeting_scheduler_loop() -> None:
                 unix_ts = int(meeting_dt.timestamp())
                 notes_line = f"\n📝 {m['notes']}" if m.get("notes") else ""
                 await channel.send(
-                    f"@everyone 📅 **Meeting Today:** **{m['title']}**\n"
+                    f"{mentions} 📅 **Meeting Today:** **{m['title']}**\n"
                     f"🕒 `{meeting_dt.strftime('%m/%d/%y %I:%M %p')} PHT` (<t:{unix_ts}:R>){notes_line}"
                 )
             db.mark_meeting_morning_ping(m["id"], today_str)
@@ -1334,7 +1433,7 @@ async def meeting_scheduler_loop() -> None:
             if channel:
                 notes_line = f"\n📝 {m['notes']}" if m.get("notes") else ""
                 await channel.send(
-                    f"@everyone ⏰ **Starting in 5 minutes:** **{m['title']}**! Please start joining.{notes_line}"
+                    f"{mentions} ⏰ **Starting in 5 minutes:** **{m['title']}**! Please start joining.{notes_line}"
                 )
             db.mark_meeting_five_min_ping(m["id"], m["next_run_at"])
 
