@@ -38,6 +38,12 @@ class LogicTests(unittest.TestCase):
         self.assertEqual(parse_deadline_date("1/5/27"), "2027-01-05")
         self.assertEqual(parse_deadline_date("12/28/26"), "2026-12-28")
         self.assertEqual(format_display_date("2027-01-05"), "01/05/27")
+        # Optional year uses current Asia/Manila year
+        from logic import now_manila, parse_flexible_date
+
+        current_year = now_manila().year
+        self.assertEqual(parse_flexible_date("12/28"), date(current_year, 12, 28))
+        self.assertEqual(parse_flexible_date("1/5", default_year=2026), date(2026, 1, 5))
 
     def test_parse_manila_datetime_and_utc_conversion(self) -> None:
         dt = parse_manila_datetime("12/25/26", "08:00")

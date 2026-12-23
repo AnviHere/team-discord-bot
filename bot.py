@@ -163,7 +163,7 @@ class MeetingGroup(app_commands.Group):
     )
     @app_commands.describe(
         title="Meeting title",
-        date="Date in MM/DD/YY (e.g. 12/28/26)",
+        date="Date in MM/DD or MM/DD/YY (year optional, e.g. 12/28 or 01/05/27)",
         time_str="24-hour time in HH:MM PHT (e.g. 14:30)",
         channel="Channel to post reminders in (defaults to current channel)",
         notes="Optional agenda or meeting link",
@@ -187,7 +187,7 @@ class MeetingGroup(app_commands.Group):
             dt_manila = parse_manila_datetime(date, time_str)
         except ValueError as exc:
             await interaction.response.send_message(
-                f"Invalid date/time: {exc}\nUse `MM/DD/YY` and 24-hour `HH:MM` (e.g. `12/28/26`, `14:30`).",
+                f"Invalid date/time: {exc}\nUse `MM/DD` or `MM/DD/YY` (year optional) and 24-hour `HH:MM` (e.g. `12/28`, `14:30`).",
                 ephemeral=True,
             )
             return
@@ -223,7 +223,7 @@ class MeetingGroup(app_commands.Group):
     )
     @app_commands.describe(
         title="Meeting title",
-        start_date="First meeting date in MM/DD/YY (e.g. 12/28/26)",
+        start_date="First meeting date in MM/DD or MM/DD/YY (year optional)",
         time_str="24-hour time in HH:MM PHT (e.g. 09:30)",
         frequency="How often the meeting repeats",
         channel="Channel to post reminders in (defaults to current channel)",
@@ -355,9 +355,9 @@ class MeetingGroup(app_commands.Group):
 
 class BatchAddTasksModal(discord.ui.Modal, title="Batch Add Tasks"):
     tasks_input = discord.ui.TextInput(
-        label="Tasks (one per line)",
+        label="Tasks (one per line; year is optional)",
         style=discord.TextStyle.paragraph,
-        placeholder="Finish landing page | 12/28/26\nReview PR | 01/05/27\nUpdate docs",
+        placeholder="Finish landing page | 12/28\nReview PR | 01/05/27\nUpdate docs",
         required=True,
         max_length=2000,
     )
@@ -372,7 +372,7 @@ class BatchAddTasksModal(discord.ui.Modal, title="Batch Add Tasks"):
         items = parse_batch_task_lines(self.tasks_input.value)
         if not items:
             await interaction.response.send_message(
-                "No valid tasks found. Enter one task per line (e.g. `Fix login | 12/28/26`).",
+                "No valid tasks found. Enter one task per line (e.g. `Fix login | 12/28`, year optional).",
                 ephemeral=True,
             )
             return
@@ -398,6 +398,157 @@ class BatchAddTasksModal(discord.ui.Modal, title="Batch Add Tasks"):
             f"✅ Added **{len(added_ids)}** tasks (`#{added_ids[0]}`–`#{added_ids[-1]}`) and updated the list!",
             ephemeral=True,
         )
+
+
+class BatchDoneSelect(discord.ui.Select):
+    def __init__(self, channel_id: int, tasks_rows: list[dict]) -> None:
+        self.channel_id = channel_id
+        options = [
+            discord.SelectOption(
+                label=f"#{t['id']} {t['title']}"[:100],
+                description=(
+                    f"Due {format_display_date(t['deadline'])}"
+                    if t.get("deadline")
+                    else "No deadline"
+                ),
+                value=str(t["id"]),
+            )
+            for t in tasks_rows[:25]
+        ]
+        super().__init__(
+            placeholder="Select tasks to mark as Done (🟩)...",
+            min_values=1,
+            max_values=len(options),
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        ids = [int(v) for v in self.values]
+        for tid in ids:
+            db.update_task(tid, status="done")
+        await sync_or_post_task_list_message(bot, self.channel_id)
+        tags = ", ".join(f"`#{i}`" for i in ids)
+        await interaction.edit_original_response(
+            content=f"🟩 Marked **{len(ids)}** task(s) as done: {tags}",
+            view=None,
+        )
+
+
+class BatchDoneView(discord.ui.View):
+    def __init__(self, channel_id: int, tasks_rows: list[dict]) -> None:
+        super().__init__(timeout=180)
+        self.add_item(BatchDoneSelect(channel_id, tasks_rows))
+
+
+class BatchEditModal(discord.ui.Modal, title="Batch Edit Selected Tasks"):
+    status_input = discord.ui.TextInput(
+        label="New status (optional: todo, in_progress, done)",
+        placeholder="Leave blank to keep current status",
+        required=False,
+        max_length=20,
+    )
+    deadline_input = discord.ui.TextInput(
+        label="New deadline (MM/DD or MM/DD/YY, year optional)",
+        placeholder="e.g. 12/28 or 01/05/27 or 'none' to clear (blank = keep)",
+        required=False,
+        max_length=20,
+    )
+
+    def __init__(self, channel_id: int, task_ids: list[int]) -> None:
+        super().__init__()
+        self.channel_id = channel_id
+        self.task_ids = task_ids
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        raw_status = self.status_input.value.strip().lower()
+        new_status: Optional[str] = None
+        if raw_status:
+            aliases = {
+                "todo": "todo",
+                "to do": "todo",
+                "in_progress": "in_progress",
+                "in progress": "in_progress",
+                "progress": "in_progress",
+                "done": "done",
+            }
+            if raw_status not in aliases:
+                await interaction.response.send_message(
+                    "Invalid status. Use `todo`, `in_progress`, `done`, or leave blank.",
+                    ephemeral=True,
+                )
+                return
+            new_status = aliases[raw_status]
+
+        raw_deadline = self.deadline_input.value.strip()
+        clear_deadline = False
+        iso_deadline: Optional[str] = None
+        if raw_deadline:
+            if raw_deadline.lower() in ("none", "clear", "-"):
+                clear_deadline = True
+            else:
+                try:
+                    iso_deadline = parse_deadline_date(raw_deadline)
+                except ValueError:
+                    await interaction.response.send_message(
+                        "Invalid deadline. Use `MM/DD` or `MM/DD/YY` (year optional), `none`, or leave blank.",
+                        ephemeral=True,
+                    )
+                    return
+
+        if new_status is None and iso_deadline is None and not clear_deadline:
+            await interaction.response.send_message(
+                "No changes entered (both fields were blank).", ephemeral=True
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        for tid in self.task_ids:
+            db.update_task(
+                tid,
+                deadline=iso_deadline,
+                clear_deadline=clear_deadline,
+                status=new_status,
+            )
+        await sync_or_post_task_list_message(bot, self.channel_id)
+        tags = ", ".join(f"`#{i}`" for i in self.task_ids)
+        await interaction.followup.send(
+            f"✏️ Updated **{len(self.task_ids)}** task(s): {tags}",
+            ephemeral=True,
+        )
+
+
+class BatchEditSelect(discord.ui.Select):
+    def __init__(self, channel_id: int, tasks_rows: list[dict]) -> None:
+        self.channel_id = channel_id
+        options = [
+            discord.SelectOption(
+                label=f"#{t['id']} {t['title']}"[:100],
+                description=(
+                    f"{t['status']} | Due {format_display_date(t['deadline'])}"
+                    if t.get("deadline")
+                    else f"{t['status']} | No deadline"
+                ),
+                value=str(t["id"]),
+            )
+            for t in tasks_rows[:25]
+        ]
+        super().__init__(
+            placeholder="Select tasks to edit...",
+            min_values=1,
+            max_values=len(options),
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        ids = [int(v) for v in self.values]
+        await interaction.response.send_modal(BatchEditModal(self.channel_id, ids))
+
+
+class BatchEditView(discord.ui.View):
+    def __init__(self, channel_id: int, tasks_rows: list[dict]) -> None:
+        super().__init__(timeout=180)
+        self.add_item(BatchEditSelect(channel_id, tasks_rows))
 
 
 # ======================================================================
@@ -444,7 +595,7 @@ class TaskGroup(app_commands.Group):
     )
     @app_commands.describe(
         title="Task description",
-        deadline="Optional deadline in MM/DD/YY (e.g. 12/28/26)",
+        deadline="Optional deadline in MM/DD or MM/DD/YY (year optional, e.g. 12/28 or 01/05/27)",
         owner="Owner (only needed if initializing this thread for the first time)",
     )
     async def add_task(
@@ -466,7 +617,7 @@ class TaskGroup(app_commands.Group):
                 iso_deadline = parse_deadline_date(deadline)
             except ValueError:
                 await interaction.response.send_message(
-                    "Invalid deadline format. Use `MM/DD/YY` (e.g. `12/28/26`).",
+                    "Invalid deadline format. Use `MM/DD` or `MM/DD/YY` (year optional, e.g. `12/28` or `01/05/27`).",
                     ephemeral=True,
                 )
                 return
@@ -523,7 +674,7 @@ class TaskGroup(app_commands.Group):
     @app_commands.describe(
         task_id="Task ID to edit",
         title="New task title",
-        deadline="New deadline MM/DD/YY (e.g. 12/28/26), or 'none' to clear",
+        deadline="New deadline MM/DD or MM/DD/YY (year optional), or 'none' to clear",
         status="New status",
     )
     @app_commands.choices(
@@ -568,7 +719,7 @@ class TaskGroup(app_commands.Group):
                     iso_deadline = parse_deadline_date(deadline)
                 except ValueError:
                     await interaction.response.send_message(
-                        "Invalid deadline. Use `MM/DD/YY` (e.g. `12/28/26`) or `none`.",
+                        "Invalid deadline. Use `MM/DD` or `MM/DD/YY` (year optional) or `none`.",
                         ephemeral=True,
                     )
                     return
@@ -584,6 +735,32 @@ class TaskGroup(app_commands.Group):
         await sync_or_post_task_list_message(bot, interaction.channel_id)
         await interaction.followup.send(
             f"✏️ Updated task `[#{task_id}]`.", ephemeral=True
+        )
+
+    @app_commands.command(
+        name="batch_edit",
+        description="Choose multiple tasks to edit their status and/or deadline at once.",
+    )
+    async def batch_edit_tasks(self, interaction: discord.Interaction) -> None:
+        if not interaction.channel_id:
+            return
+        task_list = db.get_task_list_by_channel(interaction.channel_id)
+        if not task_list:
+            await interaction.response.send_message(
+                "No task list found in this thread. Use `/task init` or `/task add` first.",
+                ephemeral=True,
+            )
+            return
+        tasks_rows = db.get_tasks_for_list(task_list["id"])
+        if not tasks_rows:
+            await interaction.response.send_message(
+                "There are no tasks in this thread yet.", ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            "Select the tasks you want to edit:",
+            view=BatchEditView(interaction.channel_id, tasks_rows),
+            ephemeral=True,
         )
 
     @app_commands.command(
@@ -613,6 +790,33 @@ class TaskGroup(app_commands.Group):
         await sync_or_post_task_list_message(bot, interaction.channel_id)
         await interaction.followup.send(
             f"🟩 Marked task `[#{task_id}]` as done!", ephemeral=True
+        )
+
+    @app_commands.command(
+        name="batch_done",
+        description="Choose multiple tasks to mark as done (🟩) at once.",
+    )
+    async def batch_done_tasks(self, interaction: discord.Interaction) -> None:
+        if not interaction.channel_id:
+            return
+        task_list = db.get_task_list_by_channel(interaction.channel_id)
+        if not task_list:
+            await interaction.response.send_message(
+                "No task list found in this thread.", ephemeral=True
+            )
+            return
+        open_tasks = [
+            t for t in db.get_tasks_for_list(task_list["id"]) if t["status"] != "done"
+        ]
+        if not open_tasks:
+            await interaction.response.send_message(
+                "All tasks in this thread are already done!", ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            "Select the tasks to mark as done:",
+            view=BatchDoneView(interaction.channel_id, open_tasks),
+            ephemeral=True,
         )
 
     @app_commands.command(

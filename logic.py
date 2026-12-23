@@ -36,7 +36,7 @@ _SQUARE_TO_STATUS = {
     SQUARE_DONE: "done",
 }
 
-_DATE_TOKEN = r"(?:\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2})"
+_DATE_TOKEN = r"(?:\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d{4}-\d{2}-\d{2})"
 
 _LINE_PATTERN = re.compile(
     r"^\s*(?P<square>[🟥🟧🟨🟦🟩])\s*(?:\[(?:#)?(?P<id>\d+)\]\s*)?(?P<rest>.+?)\s*$"
@@ -66,25 +66,30 @@ def now_manila() -> datetime:
     return datetime.now(MANILA_TZ)
 
 
-def parse_flexible_date(date_str: str) -> date:
-    """Parse MM/DD/YY (preferred), MM/DD/YYYY, MM-DD-YY, or YYYY-MM-DD."""
+def parse_flexible_date(
+    date_str: str, default_year: Optional[int] = None
+) -> date:
+    """Parse MM/DD (year optional -> current year), MM/DD/YY, MM/DD/YYYY, or YYYY-MM-DD."""
     s = date_str.strip()
     iso_match = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", s)
     if iso_match:
         y, m, d = map(int, iso_match.groups())
         return date(y, m, d)
 
-    mdy_match = re.fullmatch(r"(\d{1,2})[/-](\d{1,2})[/-](\d{2}|\d{4})", s)
+    mdy_match = re.fullmatch(r"(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2}|\d{4}))?", s)
     if mdy_match:
         m_str, d_str, y_str = mdy_match.groups()
         m, d = int(m_str), int(d_str)
-        y = int(y_str)
-        if len(y_str) == 2:
-            y += 2000
+        if y_str is None:
+            y = default_year if default_year is not None else now_manila().year
+        else:
+            y = int(y_str)
+            if len(y_str) == 2:
+                y += 2000
         return date(y, m, d)
 
     raise ValueError(
-        "Use MM/DD/YY format (e.g. `12/28/26` or `01/05/27`)."
+        "Use MM/DD or MM/DD/YY (year is optional, e.g. `12/28` or `01/05/27`)."
     )
 
 
