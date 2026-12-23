@@ -363,7 +363,7 @@ class BatchAddTasksModal(discord.ui.Modal, title="Batch Add Tasks"):
     tasks_input = discord.ui.TextInput(
         label="Tasks (one per line; year is optional)",
         style=discord.TextStyle.paragraph,
-        placeholder="Finish landing page | 12/28\nReview PR | 01/05/27\nUpdate docs",
+        placeholder="Finish landing page 12/28\nReview PR 01/05/27\nUpdate docs",
         required=True,
         max_length=2000,
     )
@@ -378,7 +378,7 @@ class BatchAddTasksModal(discord.ui.Modal, title="Batch Add Tasks"):
         items = parse_batch_task_lines(self.tasks_input.value)
         if not items:
             await interaction.response.send_message(
-                "No valid tasks found. Enter one task per line (e.g. `Fix login | 12/28`, year optional).",
+                "No valid tasks found. Enter one task per line (e.g. `Fix login 12/28`, year optional).",
                 ephemeral=True,
             )
             return
@@ -447,13 +447,7 @@ class BatchDoneView(discord.ui.View):
         self.add_item(BatchDoneSelect(channel_id, tasks_rows))
 
 
-class BatchEditModal(discord.ui.Modal, title="Update Selected Task(s)"):
-    status_input = discord.ui.TextInput(
-        label="Status (todo, in_progress, done)",
-        placeholder="Leave blank to keep current status",
-        required=False,
-        max_length=20,
-    )
+class BatchEditModal(discord.ui.Modal, title="Update Deadline / Title"):
     deadline_input = discord.ui.TextInput(
         label="Deadline (MM/DD or MM/DD/YY; year opt.)",
         placeholder="e.g. 12/28 or 01/05/27 or 'none' to clear (blank = keep)",
@@ -461,10 +455,16 @@ class BatchEditModal(discord.ui.Modal, title="Update Selected Task(s)"):
         max_length=20,
     )
 
-    def __init__(self, channel_id: int, task_ids: list[int]) -> None:
+    def __init__(
+        self,
+        channel_id: int,
+        task_ids: list[int],
+        selected_status: Optional[str] = None,
+    ) -> None:
         super().__init__()
         self.channel_id = channel_id
         self.task_ids = task_ids
+        self.selected_status = selected_status
         self.title_input: Optional[discord.ui.TextInput] = None
         if len(task_ids) == 1:
             existing = db.get_task(task_ids[0])
@@ -477,25 +477,6 @@ class BatchEditModal(discord.ui.Modal, title="Update Selected Task(s)"):
             self.add_item(self.title_input)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        raw_status = self.status_input.value.strip().lower()
-        new_status: Optional[str] = None
-        if raw_status:
-            aliases = {
-                "todo": "todo",
-                "to do": "todo",
-                "in_progress": "in_progress",
-                "in progress": "in_progress",
-                "progress": "in_progress",
-                "done": "done",
-            }
-            if raw_status not in aliases:
-                await interaction.response.send_message(
-                    "Invalid status. Use `todo`, `in_progress`, `done`, or leave blank.",
-                    ephemeral=True,
-                )
-                return
-            new_status = aliases[raw_status]
-
         raw_deadline = self.deadline_input.value.strip()
         clear_deadline = False
         iso_deadline: Optional[str] = None
@@ -520,13 +501,13 @@ class BatchEditModal(discord.ui.Modal, title="Update Selected Task(s)"):
                 new_title = candidate
 
         if (
-            new_status is None
+            self.selected_status is None
             and iso_deadline is None
             and not clear_deadline
             and new_title is None
         ):
             await interaction.response.send_message(
-                "No changes entered.", ephemeral=True
+                "No changes selected or entered.", ephemeral=True
             )
             return
 
@@ -537,7 +518,7 @@ class BatchEditModal(discord.ui.Modal, title="Update Selected Task(s)"):
                 title=new_title,
                 deadline=iso_deadline,
                 clear_deadline=clear_deadline,
-                status=new_status,
+                status=self.selected_status,
             )
         await sync_or_post_task_list_message(bot, self.channel_id)
         tags = ", ".join(f"`#{i}`" for i in self.task_ids)
@@ -548,8 +529,7 @@ class BatchEditModal(discord.ui.Modal, title="Update Selected Task(s)"):
 
 
 class BatchEditSelect(discord.ui.Select):
-    def __init__(self, channel_id: int, tasks_rows: list[dict]) -> None:
-        self.channel_id = channel_id
+    def __init__(self, tasks_rows: list[dict]) -> None:
         options = [
             discord.SelectOption(
                 label=f"#{t['id']} {t['title']}"[:100],
@@ -563,21 +543,103 @@ class BatchEditSelect(discord.ui.Select):
             for t in tasks_rows[:25]
         ]
         super().__init__(
-            placeholder="Select 1 or more tasks to update...",
+            placeholder="1. Select 1 or more tasks...",
             min_values=1,
             max_values=len(options),
             options=options,
+            row=0,
         )
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        ids = [int(v) for v in self.values]
-        await interaction.response.send_modal(BatchEditModal(self.channel_id, ids))
+        assert isinstance(self.view, BatchEditView)
+        self.view.selected_task_ids = [int(v) for v in self.values]
+        await interaction.response.defer()
+
+
+class BatchEditStatusSelect(discord.ui.Select):
+    def __init__(self) -> None:
+        options = [
+            discord.SelectOption(label="Keep current status", value="__keep__", emoji="➖"),
+            discord.SelectOption(label="To Do", value="todo", emoji="🟦"),
+            discord.SelectOption(label="In Progress", value="in_progress", emoji="🟨"),
+            discord.SelectOption(label="Blocked", value="blocked", emoji="🟪"),
+            discord.SelectOption(label="Done", value="done", emoji="🟩"),
+        ]
+        super().__init__(
+            placeholder="2. Choose new status (optional)...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=1,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        assert isinstance(self.view, BatchEditView)
+        choice = self.values[0]
+        self.view.selected_status = None if choice == "__keep__" else choice
+        await interaction.response.defer()
 
 
 class BatchEditView(discord.ui.View):
     def __init__(self, channel_id: int, tasks_rows: list[dict]) -> None:
         super().__init__(timeout=180)
-        self.add_item(BatchEditSelect(channel_id, tasks_rows))
+        self.channel_id = channel_id
+        self.selected_task_ids: list[int] = []
+        self.selected_status: Optional[str] = None
+        self.add_item(BatchEditSelect(tasks_rows))
+        self.add_item(BatchEditStatusSelect())
+
+    @discord.ui.button(
+        label="Save Status",
+        emoji="💾",
+        style=discord.ButtonStyle.success,
+        row=2,
+    )
+    async def save_status_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not self.selected_task_ids:
+            await interaction.response.send_message(
+                "Please select at least 1 task in step 1 first.", ephemeral=True
+            )
+            return
+        if self.selected_status is None:
+            await interaction.response.send_message(
+                "Choose a new status in step 2, or click **Edit Deadline / Title**.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        for tid in self.selected_task_ids:
+            db.update_task(tid, status=self.selected_status)
+        await sync_or_post_task_list_message(bot, self.channel_id)
+        tags = ", ".join(f"`#{i}`" for i in self.selected_task_ids)
+        await interaction.edit_original_response(
+            content=f"✏️ Updated **{len(self.selected_task_ids)}** task(s) to **{self.selected_status}**: {tags}",
+            view=None,
+        )
+
+    @discord.ui.button(
+        label="Edit Deadline / Title",
+        emoji="📝",
+        style=discord.ButtonStyle.primary,
+        row=2,
+    )
+    async def edit_modal_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not self.selected_task_ids:
+            await interaction.response.send_message(
+                "Please select at least 1 task in step 1 first.", ephemeral=True
+            )
+            return
+        await interaction.response.send_modal(
+            BatchEditModal(
+                self.channel_id,
+                self.selected_task_ids,
+                selected_status=self.selected_status,
+            )
+        )
 
 
 class TaskListActionsView(discord.ui.View):

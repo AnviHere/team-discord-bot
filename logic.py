@@ -11,13 +11,16 @@ MANILA_TZ = ZoneInfo("Asia/Manila")
 UTC_TZ = ZoneInfo("UTC")
 
 VALID_FREQUENCIES = ("daily", "weekly", "biweekly", "monthly")
-VALID_STATUSES = ("todo", "in_progress", "done")
+VALID_STATUSES = ("todo", "in_progress", "blocked", "done")
 
 SQUARE_OVERDUE = "🟥"
 SQUARE_DUE_SOON = "🟧"
 SQUARE_IN_PROGRESS = "🟨"
 SQUARE_TODO = "🟦"
+SQUARE_BLOCKED = "🟪"
 SQUARE_DONE = "🟩"
+
+LEGEND_SEPARATOR = "────────────────────"
 
 STATUS_LEGEND = (
     "**Task Status Legend**\n"
@@ -25,6 +28,7 @@ STATUS_LEGEND = (
     f"{SQUARE_DUE_SOON} Due Soon (≤3 days)\n"
     f"{SQUARE_IN_PROGRESS} In Progress\n"
     f"{SQUARE_TODO} To Do\n"
+    f"{SQUARE_BLOCKED} Blocked\n"
     f"{SQUARE_DONE} Done"
 )
 
@@ -33,13 +37,14 @@ _SQUARE_TO_STATUS = {
     SQUARE_DUE_SOON: "todo",
     SQUARE_IN_PROGRESS: "in_progress",
     SQUARE_TODO: "todo",
+    SQUARE_BLOCKED: "blocked",
     SQUARE_DONE: "done",
 }
 
 _DATE_TOKEN = r"(?:\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d{4}-\d{2}-\d{2})"
 
 _LINE_PATTERN = re.compile(
-    r"^\s*(?P<square>[🟥🟧🟨🟦🟩])\s*(?:\[(?:#)?(?P<id>\d+)\]\s*)?(?P<rest>.+?)\s*$"
+    r"^\s*(?P<square>[🟥🟧🟨🟦🟪🟩])\s*(?:\[(?:#)?(?P<id>\d+)\]\s*)?(?P<rest>.+?)\s*$"
 )
 _CHECKBOX_PATTERN = re.compile(
     r"^\s*[-*]\s*\[(?P<mark>[ xX])\]\s*(?P<rest>.+?)\s*$"
@@ -50,6 +55,10 @@ _DEADLINE_PIPE_PATTERN = re.compile(
 )
 _DEADLINE_PAREN_PATTERN = re.compile(
     rf"\s*\((?:due:?\s*)?(?P<date>{_DATE_TOKEN})\)\s*$",
+    re.IGNORECASE,
+)
+_DEADLINE_SPACE_PATTERN = re.compile(
+    rf"\s+(?:due:?\s*)?(?P<date>{_DATE_TOKEN})\s*$",
     re.IGNORECASE,
 )
 
@@ -150,6 +159,8 @@ def compute_task_square(
     """Determine the colored square for a task based on status and deadline."""
     if status == "done":
         return SQUARE_DONE
+    if status == "blocked":
+        return SQUARE_BLOCKED
 
     if deadline:
         due = date.fromisoformat(deadline)
@@ -169,12 +180,12 @@ def render_task_list_message(
     tasks: list[dict],
     today: Optional[date] = None,
 ) -> str:
-    """Render the full task list message including the one-per-line colored square legend."""
+    """Render the full task list message including the legend and separator."""
     today = today or now_manila().date()
     lines = [
         f"📋 **Task List for <@{owner_user_id}>**",
         STATUS_LEGEND,
-        "",
+        LEGEND_SEPARATOR,
     ]
 
     if not tasks:
@@ -200,14 +211,19 @@ def render_task_list_message(
 
 
 def _extract_deadline(text: str) -> tuple[str, Optional[str]]:
-    """Extract trailing deadline (MM/DD/YY or YYYY-MM-DD) from pipe or parens."""
-    for pattern in (_DEADLINE_PIPE_PATTERN, _DEADLINE_PAREN_PATTERN):
+    """Extract trailing deadline (MM/DD, MM/DD/YY, or YYYY-MM-DD) with or without separator."""
+    for pattern in (
+        _DEADLINE_PIPE_PATTERN,
+        _DEADLINE_PAREN_PATTERN,
+        _DEADLINE_SPACE_PATTERN,
+    ):
         match = pattern.search(text)
         if match:
             try:
                 iso_date = parse_deadline_date(match.group("date"))
                 cleaned = text[: match.start()].strip()
-                return cleaned, iso_date
+                if cleaned:
+                    return cleaned, iso_date
             except ValueError:
                 pass
     return text.strip(), None
@@ -217,9 +233,9 @@ def parse_batch_task_lines(text: str) -> list[tuple[str, Optional[str]]]:
     """Parse multi-line batch task input into (title, canonical_iso_deadline) pairs.
 
     Supports lines like:
-      Finish landing page | 12/28/26
-      Review PR (01/05/27)
-      - Update docs | 12/30/26
+      Finish landing page 12/28
+      Review PR 01/05/27
+      Fix bug | 12/30/26
       Plain task without deadline
     """
     results: list[tuple[str, Optional[str]]] = []

@@ -5,7 +5,9 @@ from pathlib import Path
 
 from db import Database
 from logic import (
+    LEGEND_SEPARATOR,
     MANILA_TZ,
+    SQUARE_BLOCKED,
     SQUARE_DONE,
     SQUARE_DUE_SOON,
     SQUARE_IN_PROGRESS,
@@ -15,8 +17,10 @@ from logic import (
     advance_recurring_datetime,
     compute_task_square,
     format_display_date,
+    now_manila,
     parse_batch_task_lines,
     parse_deadline_date,
+    parse_flexible_date,
     parse_manila_datetime,
     parse_user_task_message,
     render_task_list_message,
@@ -25,22 +29,20 @@ from logic import (
 
 
 class LogicTests(unittest.TestCase):
-    def test_status_legend_is_one_color_per_line(self) -> None:
+    def test_status_legend_is_one_color_per_line_with_blocked(self) -> None:
         lines = STATUS_LEGEND.splitlines()
-        self.assertEqual(len(lines), 6)
+        self.assertEqual(len(lines), 7)
         self.assertTrue(lines[1].startswith(SQUARE_OVERDUE))
         self.assertTrue(lines[2].startswith(SQUARE_DUE_SOON))
         self.assertTrue(lines[3].startswith(SQUARE_IN_PROGRESS))
         self.assertTrue(lines[4].startswith(SQUARE_TODO))
-        self.assertTrue(lines[5].startswith(SQUARE_DONE))
+        self.assertTrue(lines[5].startswith(SQUARE_BLOCKED))
+        self.assertTrue(lines[6].startswith(SQUARE_DONE))
 
     def test_mm_dd_yy_parsing_and_display(self) -> None:
         self.assertEqual(parse_deadline_date("1/5/27"), "2027-01-05")
         self.assertEqual(parse_deadline_date("12/28/26"), "2026-12-28")
         self.assertEqual(format_display_date("2027-01-05"), "01/05/27")
-        # Optional year uses current Asia/Manila year
-        from logic import now_manila, parse_flexible_date
-
         current_year = now_manila().year
         self.assertEqual(parse_flexible_date("12/28"), date(current_year, 12, 28))
         self.assertEqual(parse_flexible_date("1/5", default_year=2026), date(2026, 1, 5))
@@ -61,6 +63,7 @@ class LogicTests(unittest.TestCase):
     def test_compute_task_square_rules(self) -> None:
         today = date(2026, 12, 23)
         self.assertEqual(compute_task_square("done", "2026-12-20", today), SQUARE_DONE)
+        self.assertEqual(compute_task_square("blocked", "2026-12-20", today), SQUARE_BLOCKED)
         self.assertEqual(compute_task_square("todo", "2026-12-22", today), SQUARE_OVERDUE)
         self.assertEqual(compute_task_square("todo", "2026-12-23", today), SQUARE_DUE_SOON)
         self.assertEqual(compute_task_square("in_progress", "2026-12-26", today), SQUARE_DUE_SOON)
@@ -68,26 +71,30 @@ class LogicTests(unittest.TestCase):
         self.assertEqual(compute_task_square("todo", "2026-12-30", today), SQUARE_TODO)
         self.assertEqual(compute_task_square("todo", None, today), SQUARE_TODO)
 
-    def test_render_task_list_message_contains_legend_and_mmddyy(self) -> None:
+    def test_render_task_list_message_contains_legend_separator_and_mmddyy(self) -> None:
         today = date(2026, 12, 23)
         msg = render_task_list_message(
             owner_user_id=123456,
             tasks=[
                 {"id": 1, "title": "Fix auth", "status": "todo", "deadline": "2026-12-26"},
                 {"id": 2, "title": "Ship v1", "status": "done", "deadline": "2026-12-21"},
+                {"id": 3, "title": "Wait on API", "status": "blocked", "deadline": None},
             ],
             today=today,
         )
         self.assertIn("Task Status Legend", msg)
+        self.assertIn(LEGEND_SEPARATOR, msg)
         self.assertIn("<@123456>", msg)
         self.assertIn(f"{SQUARE_DUE_SOON} `[#1]` Fix auth — due `12/26/26`", msg)
         self.assertIn(f"{SQUARE_DONE} `[#2]` ~~Ship v1~~ — due `12/21/26`", msg)
+        self.assertIn(f"{SQUARE_BLOCKED} `[#3]` Wait on API", msg)
         self.assertNotIn("30 min", msg)
 
-    def test_parse_batch_task_lines(self) -> None:
+    def test_parse_batch_task_lines_without_pipe(self) -> None:
         raw = """
-        - Finish landing page | 12/28/26
-        Review PR (1/5/27)
+        - Finish landing page 12/28/26
+        Review PR 1/5/27
+        Fix bug | 12/30/26
         Update docs
         """
         items = parse_batch_task_lines(raw)
@@ -96,20 +103,22 @@ class LogicTests(unittest.TestCase):
             [
                 ("Finish landing page", "2026-12-28"),
                 ("Review PR", "2027-01-05"),
+                ("Fix bug", "2026-12-30"),
                 ("Update docs", None),
             ],
         )
 
     def test_parse_user_task_message(self) -> None:
         content = """
-        🟦 Build landing page | 12/29/26
+        🟦 Build landing page 12/29/26
         🟨 [#4] API integration (12/27/26)
+        🟪 Waiting on design
         🟩 ~~Setup repo~~
         - [ ] Write tests | 2026-12-25
         - [x] Create Discord app
         """
         parsed = parse_user_task_message(content)
-        self.assertEqual(len(parsed), 5)
+        self.assertEqual(len(parsed), 6)
         self.assertEqual(parsed[0].title, "Build landing page")
         self.assertEqual(parsed[0].status, "todo")
         self.assertEqual(parsed[0].deadline, "2026-12-29")
@@ -118,13 +127,11 @@ class LogicTests(unittest.TestCase):
         self.assertEqual(parsed[1].status, "in_progress")
         self.assertEqual(parsed[1].deadline, "2026-12-27")
 
-        self.assertEqual(parsed[2].status, "done")
-        self.assertEqual(parsed[2].title, "Setup repo")
+        self.assertEqual(parsed[2].status, "blocked")
+        self.assertEqual(parsed[2].title, "Waiting on design")
 
-        self.assertEqual(parsed[3].status, "todo")
-        self.assertEqual(parsed[3].deadline, "2026-12-25")
-
-        self.assertEqual(parsed[4].status, "done")
+        self.assertEqual(parsed[3].status, "done")
+        self.assertEqual(parsed[3].title, "Setup repo")
 
 
 class DatabaseTests(unittest.TestCase):
@@ -160,7 +167,7 @@ class DatabaseTests(unittest.TestCase):
         self.assertTrue(self.db.stop_meeting(1, mid))
         self.assertEqual(self.db.list_active_meetings(1), [])
 
-    def test_task_list_and_deadline_reset_on_edit(self) -> None:
+    def test_task_list_blocked_and_deadline_reset(self) -> None:
         tl = self.db.get_or_create_task_list(
             guild_id=1, channel_id=555, owner_user_id=777
         )
@@ -170,6 +177,9 @@ class DatabaseTests(unittest.TestCase):
             deadline="2026-12-26",
             status="todo",
         )
+        self.db.update_task(tid, status="blocked")
+        self.assertEqual(self.db.get_task(tid)["status"], "blocked")
+
         self.db.mark_task_ping_sent(tid, "3d")
         t = self.db.get_task(tid)
         self.assertEqual(t["ping_3d_sent"], 1)

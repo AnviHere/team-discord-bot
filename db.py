@@ -61,7 +61,7 @@ class Database:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     task_list_id INTEGER NOT NULL REFERENCES task_lists(id) ON DELETE CASCADE,
                     title TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'todo' CHECK (status IN ('todo', 'in_progress', 'done')),
+                    status TEXT NOT NULL DEFAULT 'todo' CHECK (status IN ('todo', 'in_progress', 'blocked', 'done')),
                     deadline TEXT,
                     ping_3d_sent INTEGER NOT NULL DEFAULT 0,
                     ping_0d_sent INTEGER NOT NULL DEFAULT 0,
@@ -70,6 +70,35 @@ class Database:
                 );
                 """
             )
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'"
+            ).fetchone()
+            if row and "'blocked'" not in row["sql"]:
+                conn.executescript(
+                    """
+                    CREATE TABLE tasks_migrated (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        task_list_id INTEGER NOT NULL REFERENCES task_lists(id) ON DELETE CASCADE,
+                        title TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'todo' CHECK (status IN ('todo', 'in_progress', 'blocked', 'done')),
+                        deadline TEXT,
+                        ping_3d_sent INTEGER NOT NULL DEFAULT 0,
+                        ping_0d_sent INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    );
+                    INSERT INTO tasks_migrated (
+                        id, task_list_id, title, status, deadline,
+                        ping_3d_sent, ping_0d_sent, created_at, updated_at
+                    )
+                    SELECT
+                        id, task_list_id, title, status, deadline,
+                        ping_3d_sent, ping_0d_sent, created_at, updated_at
+                    FROM tasks;
+                    DROP TABLE tasks;
+                    ALTER TABLE tasks_migrated RENAME TO tasks;
+                    """
+                )
 
     # ------------------------------------------------------------------
     # Meetings
