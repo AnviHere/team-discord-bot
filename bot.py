@@ -42,7 +42,8 @@ def _text_hash(text: str) -> str:
 class TeamBot(commands.Bot):
     def __init__(self) -> None:
         intents = discord.Intents.default()
-        intents.message_content = True
+        if os.getenv("ENABLE_MESSAGE_CONTENT_INTENT", "").lower() in ("1", "true", "yes"):
+            intents.message_content = True
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self) -> None:
