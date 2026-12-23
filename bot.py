@@ -449,13 +449,13 @@ class BatchDoneView(discord.ui.View):
 
 class BatchEditModal(discord.ui.Modal, title="Update Selected Task(s)"):
     status_input = discord.ui.TextInput(
-        label="New status (optional: todo, in_progress, done)",
+        label="Status (todo, in_progress, done)",
         placeholder="Leave blank to keep current status",
         required=False,
         max_length=20,
     )
     deadline_input = discord.ui.TextInput(
-        label="New deadline (MM/DD or MM/DD/YY, year optional)",
+        label="Deadline (MM/DD or MM/DD/YY; year opt.)",
         placeholder="e.g. 12/28 or 01/05/27 or 'none' to clear (blank = keep)",
         required=False,
         max_length=20,
