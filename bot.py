@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 from datetime import time
 from typing import Optional
 
@@ -15,10 +16,13 @@ from dotenv import load_dotenv
 from db import Database
 from logic import (
     MANILA_TZ,
+    TASKS_PER_PAGE,
     advance_recurring_datetime,
+    clamp_page,
     format_display_date,
     format_role_mentions,
     from_utc_iso_to_manila,
+    get_total_pages,
     now_manila,
     parse_batch_task_lines,
     parse_deadline_date,
@@ -53,16 +57,45 @@ def _text_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+_PAGE_LABEL_RE = re.compile(r"Page\s+(\d+)\s*/\s*(\d+)")
+
+
+def _task_list_render_hash(
+    rendered: str, page: int, total_pages: int, total_tasks: int
+) -> str:
+    return _text_hash(f"{rendered}|p={page}/{total_pages}/{total_tasks}")
+
+
+def _extract_page_from_message(message: Optional[discord.Message]) -> int:
+    if message is None:
+        return 1
+    for row in getattr(message, "components", ()) or ():
+        for child in getattr(row, "children", ()) or ():
+            if getattr(child, "custom_id", None) == "task_list:page":
+                label = getattr(child, "label", "") or ""
+                match = _PAGE_LABEL_RE.search(label)
+                if match:
+                    try:
+                        return max(1, int(match.group(1)))
+                    except ValueError:
+                        return 1
+    return 1
+
+
 def _has_expected_task_list_buttons(
     message: discord.Message, view: discord.ui.View
 ) -> bool:
     expected = [
-        (child.custom_id, child.label)
+        (child.custom_id, child.label, bool(child.disabled))
         for child in view.children
         if isinstance(child, discord.ui.Button)
     ]
     actual = [
-        (getattr(child, "custom_id", None), getattr(child, "label", None))
+        (
+            getattr(child, "custom_id", None),
+            getattr(child, "label", None),
+            bool(getattr(child, "disabled", False)),
+        )
         for row in message.components
         for child in getattr(row, "children", ())
     ]
@@ -89,7 +122,7 @@ class TeamBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self) -> None:
-        self.add_view(TaskListActionsView())
+        self.add_view(TaskListActionsView(page=2, total_pages=3))
         self.add_view(MeetingPanelView())
         self.tree.add_command(MeetingGroup())
         self.tree.add_command(TaskGroup())
@@ -158,6 +191,7 @@ async def sync_or_post_task_list_message(
     *,
     bump: bool = False,
     channel: Optional[discord.abc.Messageable] = None,
+    page: Optional[int] = None,
 ) -> Optional[discord.Message]:
     """Render the task list for a thread/channel and edit or repost the bot message."""
     async with _get_channel_lock(channel_id):
@@ -168,15 +202,6 @@ async def sync_or_post_task_list_message(
         target_channel = channel or await fetch_messageable(client, channel_id)
         if target_channel is None:
             return None
-
-        tasks_rows = db.get_tasks_for_list(task_list["id"])
-        rendered = render_task_list_message(
-            owner_user_id=task_list["owner_user_id"],
-            tasks=tasks_rows,
-            today=now_manila().date(),
-        )
-        rendered_hash = _text_hash(rendered)
-        view = TaskListActionsView()
 
         bot_msg_id = task_list.get("bot_message_id")
         existing_msg: Optional[discord.Message] = None
@@ -193,6 +218,31 @@ async def sync_or_post_task_list_message(
                     exc,
                 )
                 return None
+
+        tasks_rows = db.get_tasks_for_list(task_list["id"])
+        total_tasks = len(tasks_rows)
+        total_pages = get_total_pages(total_tasks, TASKS_PER_PAGE)
+        requested_page = (
+            page if page is not None else _extract_page_from_message(existing_msg)
+        )
+        current_page = clamp_page(requested_page, total_tasks, TASKS_PER_PAGE)
+
+        rendered = render_task_list_message(
+            owner_user_id=task_list["owner_user_id"],
+            tasks=tasks_rows,
+            today=now_manila().date(),
+            page=current_page,
+            page_size=TASKS_PER_PAGE,
+        )
+        rendered_hash = _task_list_render_hash(
+            rendered, current_page, total_pages, total_tasks
+        )
+        view = TaskListActionsView(
+            page=current_page,
+            total_pages=total_pages,
+            total_tasks=total_tasks,
+            page_size=TASKS_PER_PAGE,
+        )
 
         if bump:
             try:
@@ -1241,8 +1291,121 @@ class ConfirmClearView(discord.ui.View):
 
 
 class TaskListActionsView(discord.ui.View):
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        page: int = 1,
+        total_pages: int = 1,
+        total_tasks: int = 0,
+        page_size: int = TASKS_PER_PAGE,
+    ) -> None:
         super().__init__(timeout=None)
+        self.page = max(1, page)
+        self.total_pages = max(1, total_pages)
+        self.total_tasks = max(0, total_tasks)
+        self.page_size = max(1, page_size)
+
+        if self.total_pages > 1:
+            current_page = min(self.page, self.total_pages)
+            if self.total_tasks > 0:
+                start = (current_page - 1) * self.page_size + 1
+                end = min(self.total_tasks, current_page * self.page_size)
+                page_label = (
+                    f"Page {current_page}/{self.total_pages} • {start}–{end} of {self.total_tasks}"
+                )
+            else:
+                page_label = f"Page {current_page}/{self.total_pages}"
+
+            prev_btn = discord.ui.Button(
+                label="Prev",
+                emoji="◀️",
+                style=discord.ButtonStyle.secondary,
+                custom_id="task_list:prev",
+                row=1,
+                disabled=(current_page <= 1),
+            )
+            prev_btn.callback = self._make_page_callback(-1)
+
+            page_btn = discord.ui.Button(
+                label=page_label[:80],
+                style=discord.ButtonStyle.secondary,
+                custom_id="task_list:page",
+                row=1,
+                disabled=True,
+            )
+
+            next_btn = discord.ui.Button(
+                label="Next",
+                emoji="▶️",
+                style=discord.ButtonStyle.secondary,
+                custom_id="task_list:next",
+                row=1,
+                disabled=(current_page >= self.total_pages),
+            )
+            next_btn.callback = self._make_page_callback(1)
+
+            self.add_item(prev_btn)
+            self.add_item(page_btn)
+            self.add_item(next_btn)
+
+    def _make_page_callback(self, delta: int):
+        async def _callback(interaction: discord.Interaction) -> None:
+            await self._handle_page_change(interaction, delta)
+
+        return _callback
+
+    async def _handle_page_change(
+        self, interaction: discord.Interaction, delta: int
+    ) -> None:
+        if not interaction.channel_id:
+            await interaction.response.send_message(
+                "This button can only be used inside a server channel or thread.",
+                ephemeral=True,
+            )
+            return
+        try:
+            async with _get_channel_lock(interaction.channel_id):
+                task_list = db.get_task_list_by_channel(interaction.channel_id)
+                if not task_list:
+                    await interaction.response.send_message(
+                        "No task list found in this thread.", ephemeral=True
+                    )
+                    return
+
+                tasks_rows = db.get_tasks_for_list(task_list["id"])
+                total_tasks = len(tasks_rows)
+                total_pages = get_total_pages(total_tasks, self.page_size)
+                current_page = _extract_page_from_message(interaction.message)
+                new_page = clamp_page(current_page + delta, total_tasks, self.page_size)
+
+                content = render_task_list_message(
+                    owner_user_id=task_list["owner_user_id"],
+                    tasks=tasks_rows,
+                    today=now_manila().date(),
+                    page=new_page,
+                    page_size=self.page_size,
+                )
+                view = TaskListActionsView(
+                    page=new_page,
+                    total_pages=total_pages,
+                    total_tasks=total_tasks,
+                    page_size=self.page_size,
+                )
+                await interaction.response.edit_message(content=content, view=view)
+                rendered_hash = _task_list_render_hash(
+                    content, new_page, total_pages, total_tasks
+                )
+                db.update_task_list_hash(task_list["id"], rendered_hash)
+        except Exception:
+            logger.exception(
+                "Error changing task list page (delta=%s) in channel %s",
+                delta,
+                interaction.channel_id,
+            )
+            await _send_interaction_error(
+                interaction,
+                "⚠️ Failed to change page. Please try again.",
+            )
 
     @discord.ui.button(
         label="Add",

@@ -17,10 +17,13 @@ from logic import (
     SQUARE_OVERDUE,
     SQUARE_TODO,
     STATUS_LEGEND,
+    TASKS_PER_PAGE,
     advance_recurring_datetime,
+    clamp_page,
     compute_task_square,
     format_display_date,
     format_role_mentions,
+    get_total_pages,
     now_manila,
     parse_batch_task_lines,
     parse_deadline_date,
@@ -212,6 +215,84 @@ class LogicTests(unittest.TestCase):
             wrapped,
             [ParsedTaskLine(title="Ship docs", status="done", deadline="2026-12-21", task_id=9)],
         )
+
+    def test_pagination_helpers(self) -> None:
+        self.assertEqual(TASKS_PER_PAGE, 10)
+        self.assertEqual(get_total_pages(0), 1)
+        self.assertEqual(get_total_pages(1), 1)
+        self.assertEqual(get_total_pages(10), 1)
+        self.assertEqual(get_total_pages(11), 2)
+        self.assertEqual(get_total_pages(25), 3)
+        for bad_size in (0, -1, -10):
+            with self.assertRaises(ValueError):
+                get_total_pages(5, page_size=bad_size)
+
+        self.assertEqual(clamp_page(0, 0), 1)
+        self.assertEqual(clamp_page(5, 0), 1)
+        self.assertEqual(clamp_page(-3, 23), 1)
+        self.assertEqual(clamp_page(0, 23), 1)
+        self.assertEqual(clamp_page(1, 23), 1)
+        self.assertEqual(clamp_page(2, 23), 2)
+        self.assertEqual(clamp_page(3, 23), 3)
+        self.assertEqual(clamp_page(99, 23), 3)
+
+    def test_render_task_list_message_pagination(self) -> None:
+        today = date(2026, 12, 23)
+        tasks = [
+            {
+                "id": i,
+                "title": f"Task {i:02d}",
+                "status": "todo",
+                "deadline": "2026-12-30",
+            }
+            for i in range(1, 24)
+        ]
+
+        page1 = render_task_list_message(123456, tasks, today=today, page=1)
+        page2 = render_task_list_message(123456, tasks, today=today, page=2)
+        page3 = render_task_list_message(123456, tasks, today=today, page=3)
+
+        self.assertEqual(
+            page1,
+            render_task_list_message(123456, tasks[0:10], today=today, page=None),
+        )
+        self.assertEqual(
+            page2,
+            render_task_list_message(123456, tasks[10:20], today=today, page=None),
+        )
+        self.assertEqual(
+            page3,
+            render_task_list_message(123456, tasks[20:23], today=today, page=None),
+        )
+
+        # Out-of-range page numbers clamp cleanly to first/last page.
+        self.assertEqual(
+            render_task_list_message(123456, tasks, today=today, page=0), page1
+        )
+        self.assertEqual(
+            render_task_list_message(123456, tasks, today=today, page=99), page3
+        )
+
+        # Verify no spillover across pages.
+        for i in range(1, 24):
+            marker = f"`[#{i}]`"
+            if 1 <= i <= 10:
+                self.assertIn(marker, page1)
+                self.assertNotIn(marker, page2)
+                self.assertNotIn(marker, page3)
+            elif 11 <= i <= 20:
+                self.assertNotIn(marker, page1)
+                self.assertIn(marker, page2)
+                self.assertNotIn(marker, page3)
+            else:
+                self.assertNotIn(marker, page1)
+                self.assertNotIn(marker, page2)
+                self.assertIn(marker, page3)
+
+        # No extra page header/footer line should be added.
+        self.assertNotIn("Page ", page1)
+        self.assertNotIn("Page ", page2)
+        self.assertNotIn("Page ", page3)
 
 
 class DatabaseTests(unittest.TestCase):

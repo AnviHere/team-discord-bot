@@ -44,6 +44,7 @@ _SQUARE_TO_STATUS = {
 _DATE_TOKEN = r"(?:\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d{4}-\d{2}-\d{2})"
 
 DISCORD_MAX_MESSAGE_LENGTH = 2000
+TASKS_PER_PAGE = 10
 
 _LINE_PATTERN = re.compile(
     r"^\s*(?P<square>[🟥🟧🟨🟦🟪🟩])\s*(?:`?\[(?:#)?(?P<id>\d+)\]`?\s*)?(?P<rest>.+?)\s*$"
@@ -194,13 +195,35 @@ def compute_task_square(
     return SQUARE_TODO
 
 
+def get_total_pages(task_count: int, page_size: int = TASKS_PER_PAGE) -> int:
+    """Return the total number of pages for the given task count and page size."""
+    if page_size <= 0:
+        raise ValueError("page_size must be positive.")
+    if task_count <= 0:
+        return 1
+    return max(1, (task_count + page_size - 1) // page_size)
+
+
+def clamp_page(page: int, task_count: int, page_size: int = TASKS_PER_PAGE) -> int:
+    """Clamp a 1-indexed page number to [1, total_pages]."""
+    return max(1, min(get_total_pages(task_count, page_size), page))
+
+
 def render_task_list_message(
     owner_user_id: int,
     tasks: list[dict],
     today: Optional[date] = None,
+    *,
+    page: Optional[int] = None,
+    page_size: int = TASKS_PER_PAGE,
 ) -> str:
     """Render the full task list message including the legend and separator."""
     today = today or now_manila().date()
+    if page is not None:
+        clamped = clamp_page(page, len(tasks), page_size)
+        start = (clamped - 1) * page_size
+        tasks = tasks[start : start + page_size]
+
     header_lines = [
         f"📋 **Task List for <@{owner_user_id}>**",
         STATUS_LEGEND,
