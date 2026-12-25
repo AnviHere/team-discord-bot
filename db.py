@@ -21,8 +21,19 @@ class Database:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
         try:
+            conn.execute("PRAGMA busy_timeout = 5000;")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            conn.execute("PRAGMA journal_mode = WAL;")
+        except sqlite3.OperationalError:
+            pass
+        try:
             yield conn
             conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -396,10 +407,22 @@ class Database:
         self, task_list_id: int, parsed_items: list[ParsedTaskLine]
     ) -> None:
         """Replace/update tasks in a task list from a linked user-edited message."""
-        existing = {t["id"]: t for t in self.get_tasks_for_list(task_list_id)}
-        kept_ids: set[int] = set()
-
         with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM tasks
+                WHERE task_list_id = ?
+                ORDER BY
+                    CASE status WHEN 'done' THEN 1 ELSE 0 END ASC,
+                    CASE WHEN deadline IS NULL THEN 1 ELSE 0 END ASC,
+                    deadline ASC,
+                    id ASC
+                """,
+                (task_list_id,),
+            ).fetchall()
+            existing = {int(r["id"]): dict(r) for r in rows}
+            kept_ids: set[int] = set()
+
             for item in parsed_items:
                 if item.task_id and item.task_id in existing:
                     old = existing[item.task_id]

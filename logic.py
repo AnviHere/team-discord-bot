@@ -43,22 +43,24 @@ _SQUARE_TO_STATUS = {
 
 _DATE_TOKEN = r"(?:\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d{4}-\d{2}-\d{2})"
 
+DISCORD_MAX_MESSAGE_LENGTH = 2000
+
 _LINE_PATTERN = re.compile(
-    r"^\s*(?P<square>[🟥🟧🟨🟦🟪🟩])\s*(?:\[(?:#)?(?P<id>\d+)\]\s*)?(?P<rest>.+?)\s*$"
+    r"^\s*(?P<square>[🟥🟧🟨🟦🟪🟩])\s*(?:`?\[(?:#)?(?P<id>\d+)\]`?\s*)?(?P<rest>.+?)\s*$"
 )
 _CHECKBOX_PATTERN = re.compile(
     r"^\s*[-*]\s*\[(?P<mark>[ xX])\]\s*(?P<rest>.+?)\s*$"
 )
 _DEADLINE_PIPE_PATTERN = re.compile(
-    rf"\s*(?:\||—|-)\s*(?:due:?\s*)?(?P<date>{_DATE_TOKEN})\s*$",
+    rf"\s*(?:\||—|-)\s*(?:due:?\s*)?`?(?P<date>{_DATE_TOKEN})`?\s*$",
     re.IGNORECASE,
 )
 _DEADLINE_PAREN_PATTERN = re.compile(
-    rf"\s*\((?:due:?\s*)?(?P<date>{_DATE_TOKEN})\)\s*$",
+    rf"\s*\((?:due:?\s*)?`?(?P<date>{_DATE_TOKEN})`?\)\s*$",
     re.IGNORECASE,
 )
 _DEADLINE_SPACE_PATTERN = re.compile(
-    rf"\s+(?:due:?\s*)?(?P<date>{_DATE_TOKEN})\s*$",
+    rf"\s+(?:due:?\s*)?`?(?P<date>{_DATE_TOKEN})`?\s*$",
     re.IGNORECASE,
 )
 
@@ -199,32 +201,78 @@ def render_task_list_message(
 ) -> str:
     """Render the full task list message including the legend and separator."""
     today = today or now_manila().date()
-    lines = [
+    header_lines = [
         f"📋 **Task List for <@{owner_user_id}>**",
         STATUS_LEGEND,
         LEGEND_SEPARATOR,
     ]
 
     if not tasks:
-        lines.append("_No tasks yet. Use `/task add` or click **Add** below!_")
-    else:
-        for task in tasks:
-            square = compute_task_square(
-                status=task["status"],
-                deadline=task.get("deadline"),
-                today=today,
-            )
-            title = task["title"]
-            if task["status"] == "done":
-                title = f"~~{title}~~"
-            deadline_part = (
-                f" — due `{format_display_date(task['deadline'])}`"
-                if task.get("deadline")
-                else ""
-            )
-            lines.append(f"{square} `[#{task['id']}]` {title}{deadline_part}")
+        header_lines.append("_No tasks yet. Use `/task add` or click **Add** below!_")
+        empty_message = "\n".join(header_lines)
+        if len(empty_message) > DISCORD_MAX_MESSAGE_LENGTH:
+            return empty_message[: DISCORD_MAX_MESSAGE_LENGTH - 1] + "…"
+        return empty_message
 
-    return "\n".join(lines)
+    rendered_tasks: list[str] = []
+    for task in tasks:
+        square = compute_task_square(
+            status=task["status"],
+            deadline=task.get("deadline"),
+            today=today,
+        )
+        title = task["title"]
+        if task["status"] == "done":
+            title = f"~~{title}~~"
+        deadline_part = (
+            f" — due `{format_display_date(task['deadline'])}`"
+            if task.get("deadline")
+            else ""
+        )
+        rendered_tasks.append(f"{square} `[#{task['id']}]` {title}{deadline_part}")
+
+    full_message = "\n".join(header_lines + rendered_tasks)
+    if len(full_message) <= DISCORD_MAX_MESSAGE_LENGTH:
+        return full_message
+
+    total = len(rendered_tasks)
+    header_text = "\n".join(header_lines)
+
+    def _suffix(shown: int) -> str:
+        remaining = total - shown
+        return f"... and {remaining} more task(s) (showing {shown} of {total})"
+
+    included: list[str] = []
+    current_len = len(header_text)
+    for idx, line in enumerate(rendered_tasks):
+        shown = idx + 1
+        candidate_len = current_len + 1 + len(line)
+        if shown < total:
+            if candidate_len + 1 + len(_suffix(shown)) > DISCORD_MAX_MESSAGE_LENGTH:
+                break
+        else:
+            if candidate_len > DISCORD_MAX_MESSAGE_LENGTH:
+                break
+        included.append(line)
+        current_len = candidate_len
+
+    if not included:
+        reserve = 1 + len(_suffix(1)) if total > 1 else 0
+        avail = DISCORD_MAX_MESSAGE_LENGTH - len(header_text) - 1 - reserve
+        if avail > 0:
+            first_line = rendered_tasks[0]
+            if len(first_line) > avail:
+                first_line = first_line[: avail - 1] + "…"
+            included.append(first_line)
+
+    if len(included) < total:
+        result = "\n".join([header_text, *included, _suffix(len(included))])
+    else:
+        result = "\n".join([header_text, *included])
+
+    if len(result) > DISCORD_MAX_MESSAGE_LENGTH:
+        return result[: DISCORD_MAX_MESSAGE_LENGTH - 1] + "…"
+    return result
 
 
 def _extract_deadline(text: str) -> tuple[str, Optional[str]]:
@@ -283,6 +331,8 @@ def parse_user_task_message(content: str) -> list[ParsedTaskLine]:
             if rest.startswith("~~") and rest.endswith("~~") and len(rest) > 4:
                 rest = rest[2:-2].strip()
             title, deadline = _extract_deadline(rest)
+            if title.startswith("~~") and title.endswith("~~") and len(title) > 4:
+                title = title[2:-2].strip()
             if title:
                 parsed.append(
                     ParsedTaskLine(

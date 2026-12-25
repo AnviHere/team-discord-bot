@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import os
@@ -37,9 +38,47 @@ logger = logging.getLogger("team-bot")
 
 db = Database()
 
+_channel_locks: dict[int, asyncio.Lock] = {}
+
+
+def _get_channel_lock(channel_id: int) -> asyncio.Lock:
+    lock = _channel_locks.get(channel_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _channel_locks[channel_id] = lock
+    return lock
+
 
 def _text_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _has_expected_task_list_buttons(
+    message: discord.Message, view: discord.ui.View
+) -> bool:
+    expected = [
+        (child.custom_id, child.label)
+        for child in view.children
+        if isinstance(child, discord.ui.Button)
+    ]
+    actual = [
+        (getattr(child, "custom_id", None), getattr(child, "label", None))
+        for row in message.components
+        for child in getattr(row, "children", ())
+    ]
+    return actual == expected
+
+
+async def _send_interaction_error(
+    interaction: discord.Interaction, message: str
+) -> None:
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+    except (discord.NotFound, discord.HTTPException) as exc:
+        logger.warning("Failed to send interaction error message: %s", exc)
 
 
 class TeamBot(commands.Bot):
@@ -81,6 +120,23 @@ class TeamBot(commands.Bot):
 bot = TeamBot()
 
 
+@bot.tree.error
+async def on_app_command_error(
+    interaction: discord.Interaction, error: app_commands.AppCommandError
+) -> None:
+    original = getattr(error, "original", error)
+    logger.error(
+        "Unhandled app command error in %s: %s",
+        interaction.command.qualified_name if interaction.command else "unknown",
+        error,
+        exc_info=(type(original), original, original.__traceback__),
+    )
+    await _send_interaction_error(
+        interaction,
+        "⚠️ Something went wrong while running that command. Please try again.",
+    )
+
+
 async def fetch_messageable(
     client: discord.Client, channel_id: int
 ) -> Optional[discord.abc.Messageable]:
@@ -101,58 +157,96 @@ async def sync_or_post_task_list_message(
     channel_id: int,
     *,
     bump: bool = False,
+    channel: Optional[discord.abc.Messageable] = None,
 ) -> Optional[discord.Message]:
     """Render the task list for a thread/channel and edit or repost the bot message."""
-    task_list = db.get_task_list_by_channel(channel_id)
-    if not task_list:
-        return None
+    async with _get_channel_lock(channel_id):
+        task_list = db.get_task_list_by_channel(channel_id)
+        if not task_list:
+            return None
 
-    channel = await fetch_messageable(client, channel_id)
-    if channel is None:
-        return None
+        target_channel = channel or await fetch_messageable(client, channel_id)
+        if target_channel is None:
+            return None
 
-    tasks_rows = db.get_tasks_for_list(task_list["id"])
-    rendered = render_task_list_message(
-        owner_user_id=task_list["owner_user_id"],
-        tasks=tasks_rows,
-        today=now_manila().date(),
-    )
-    rendered_hash = _text_hash(rendered)
-    view = TaskListActionsView()
+        tasks_rows = db.get_tasks_for_list(task_list["id"])
+        rendered = render_task_list_message(
+            owner_user_id=task_list["owner_user_id"],
+            tasks=tasks_rows,
+            today=now_manila().date(),
+        )
+        rendered_hash = _text_hash(rendered)
+        view = TaskListActionsView()
 
-    bot_msg_id = task_list.get("bot_message_id")
-    existing_msg: Optional[discord.Message] = None
-    if bot_msg_id:
-        try:
-            existing_msg = await channel.fetch_message(bot_msg_id)
-        except discord.NotFound:
-            existing_msg = None
-        except discord.DiscordException as exc:
-            logger.warning("Failed to fetch bot task message %s: %s", bot_msg_id, exc)
-
-    if bump:
-        if existing_msg is not None:
+        bot_msg_id = task_list.get("bot_message_id")
+        existing_msg: Optional[discord.Message] = None
+        if bot_msg_id:
             try:
-                await existing_msg.delete()
-            except discord.DiscordException:
-                pass
-        sent = await channel.send(rendered, view=view)
+                existing_msg = await target_channel.fetch_message(bot_msg_id)
+            except discord.NotFound:
+                existing_msg = None
+            except discord.DiscordException as exc:
+                logger.warning(
+                    "Failed to fetch bot task message %s in channel %s: %s",
+                    bot_msg_id,
+                    channel_id,
+                    exc,
+                )
+                return None
+
+        if bump:
+            try:
+                sent = await target_channel.send(rendered, view=view)
+            except discord.DiscordException as exc:
+                logger.exception(
+                    "Failed to send bumped task list message in channel %s: %s",
+                    channel_id,
+                    exc,
+                )
+                return None
+            db.update_task_list_bot_message(task_list["id"], sent.id, rendered_hash)
+            if existing_msg is not None:
+                try:
+                    await existing_msg.delete()
+                except discord.DiscordException as exc:
+                    logger.warning(
+                        "Failed to delete previous task list message %s in channel %s: %s",
+                        existing_msg.id,
+                        channel_id,
+                        exc,
+                    )
+            return sent
+
+        if existing_msg is not None:
+            if (
+                task_list.get("last_rendered_hash") != rendered_hash
+                or existing_msg.content != rendered
+                or not _has_expected_task_list_buttons(existing_msg, view)
+            ):
+                try:
+                    await existing_msg.edit(content=rendered, view=view)
+                except discord.DiscordException as exc:
+                    logger.exception(
+                        "Failed to edit task list message %s in channel %s: %s",
+                        existing_msg.id,
+                        channel_id,
+                        exc,
+                    )
+                    return None
+                db.update_task_list_hash(task_list["id"], rendered_hash)
+            return existing_msg
+
+        try:
+            sent = await target_channel.send(rendered, view=view)
+        except discord.DiscordException as exc:
+            logger.exception(
+                "Failed to send task list message in channel %s: %s",
+                channel_id,
+                exc,
+            )
+            return None
         db.update_task_list_bot_message(task_list["id"], sent.id, rendered_hash)
         return sent
-
-    if existing_msg is not None:
-        if (
-            task_list.get("last_rendered_hash") != rendered_hash
-            or existing_msg.content != rendered
-            or not existing_msg.components
-        ):
-            await existing_msg.edit(content=rendered, view=view)
-            db.update_task_list_hash(task_list["id"], rendered_hash)
-        return existing_msg
-
-    sent = await channel.send(rendered, view=view)
-    db.update_task_list_bot_message(task_list["id"], sent.id, rendered_hash)
-    return sent
 
 
 # ======================================================================
@@ -773,26 +867,40 @@ class BatchAddTasksModal(discord.ui.Modal, title="Batch Add Tasks"):
             return
 
         await interaction.response.defer(ephemeral=True)
-        task_list = db.get_or_create_task_list(
-            guild_id=self.guild_id,
-            channel_id=self.channel_id,
-            owner_user_id=self.owner_user_id,
-        )
-        added_ids: list[int] = []
-        for title, iso_deadline in items:
-            tid = db.add_task(
-                task_list_id=task_list["id"],
-                title=title,
-                deadline=iso_deadline,
-                status="todo",
+        try:
+            task_list = db.get_or_create_task_list(
+                guild_id=self.guild_id,
+                channel_id=self.channel_id,
+                owner_user_id=self.owner_user_id,
             )
-            added_ids.append(tid)
+            added_ids: list[int] = []
+            for title, iso_deadline in items:
+                tid = db.add_task(
+                    task_list_id=task_list["id"],
+                    title=title,
+                    deadline=iso_deadline,
+                    status="todo",
+                )
+                added_ids.append(tid)
 
-        await sync_or_post_task_list_message(bot, self.channel_id)
-        await interaction.followup.send(
-            f"✅ Added **{len(added_ids)}** tasks (`#{added_ids[0]}`–`#{added_ids[-1]}`) and updated the list!",
-            ephemeral=True,
-        )
+            updated = await sync_or_post_task_list_message(bot, self.channel_id)
+            if updated is None:
+                await interaction.followup.send(
+                    f"⚠️ Added **{len(added_ids)}** task(s) (`#{added_ids[0]}`–`#{added_ids[-1]}`), "
+                    "but failed to update the task list message. Try `/task sync`.",
+                    ephemeral=True,
+                )
+                return
+            await interaction.followup.send(
+                f"✅ Added **{len(added_ids)}** tasks (`#{added_ids[0]}`–`#{added_ids[-1]}`) and updated the list!",
+                ephemeral=True,
+            )
+        except Exception:
+            logger.exception("Error in BatchAddTasksModal.on_submit for channel %s", self.channel_id)
+            await _send_interaction_error(
+                interaction,
+                "⚠️ Failed to add tasks. Please try again.",
+            )
 
 
 class BatchDoneSelect(discord.ui.Select):
@@ -810,8 +918,11 @@ class BatchDoneSelect(discord.ui.Select):
             )
             for t in tasks_rows[:25]
         ]
+        placeholder = "Select tasks to mark as Done (🟩)..."
+        if len(tasks_rows) > 25:
+            placeholder = f"Showing first 25 of {len(tasks_rows)} tasks..."
         super().__init__(
-            placeholder="Select tasks to mark as Done (🟩)...",
+            placeholder=placeholder,
             min_values=1,
             max_values=len(options),
             options=options,
@@ -819,15 +930,28 @@ class BatchDoneSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
-        ids = [int(v) for v in self.values]
-        for tid in ids:
-            db.update_task(tid, status="done")
-        await sync_or_post_task_list_message(bot, self.channel_id)
-        tags = ", ".join(f"`#{i}`" for i in ids)
-        await interaction.edit_original_response(
-            content=f"🟩 Marked **{len(ids)}** task(s) as done: {tags}",
-            view=None,
-        )
+        try:
+            ids = [int(v) for v in self.values]
+            for tid in ids:
+                db.update_task(tid, status="done")
+            updated = await sync_or_post_task_list_message(bot, self.channel_id)
+            tags = ", ".join(f"`#{i}`" for i in ids)
+            if updated is None:
+                await interaction.edit_original_response(
+                    content=f"⚠️ Marked **{len(ids)}** task(s) as done ({tags}), but failed to refresh the task list message.",
+                    view=None,
+                )
+                return
+            await interaction.edit_original_response(
+                content=f"🟩 Marked **{len(ids)}** task(s) as done: {tags}",
+                view=None,
+            )
+        except Exception:
+            logger.exception("Error in BatchDoneSelect.callback for channel %s", self.channel_id)
+            await _send_interaction_error(
+                interaction,
+                "⚠️ Failed to mark tasks as done. Please try again.",
+            )
 
 
 class BatchDoneView(discord.ui.View):
@@ -901,20 +1025,33 @@ class BatchEditModal(discord.ui.Modal, title="Update Deadline / Title"):
             return
 
         await interaction.response.defer(ephemeral=True)
-        for tid in self.task_ids:
-            db.update_task(
-                tid,
-                title=new_title,
-                deadline=iso_deadline,
-                clear_deadline=clear_deadline,
-                status=self.selected_status,
+        try:
+            for tid in self.task_ids:
+                db.update_task(
+                    tid,
+                    title=new_title,
+                    deadline=iso_deadline,
+                    clear_deadline=clear_deadline,
+                    status=self.selected_status,
+                )
+            updated = await sync_or_post_task_list_message(bot, self.channel_id)
+            tags = ", ".join(f"`#{i}`" for i in self.task_ids)
+            if updated is None:
+                await interaction.followup.send(
+                    f"⚠️ Updated **{len(self.task_ids)}** task(s) ({tags}), but failed to refresh the task list message.",
+                    ephemeral=True,
+                )
+                return
+            await interaction.followup.send(
+                f"✏️ Updated **{len(self.task_ids)}** task(s): {tags}",
+                ephemeral=True,
             )
-        await sync_or_post_task_list_message(bot, self.channel_id)
-        tags = ", ".join(f"`#{i}`" for i in self.task_ids)
-        await interaction.followup.send(
-            f"✏️ Updated **{len(self.task_ids)}** task(s): {tags}",
-            ephemeral=True,
-        )
+        except Exception:
+            logger.exception("Error in BatchEditModal.on_submit for channel %s", self.channel_id)
+            await _send_interaction_error(
+                interaction,
+                "⚠️ Failed to update tasks. Please try again.",
+            )
 
 
 class BatchEditSelect(discord.ui.Select):
@@ -931,8 +1068,11 @@ class BatchEditSelect(discord.ui.Select):
             )
             for t in tasks_rows[:25]
         ]
+        placeholder = "1. Select 1 or more tasks..."
+        if len(tasks_rows) > 25:
+            placeholder = f"1. Showing first 25 of {len(tasks_rows)} tasks..."
         super().__init__(
-            placeholder="1. Select 1 or more tasks...",
+            placeholder=placeholder,
             min_values=1,
             max_values=len(options),
             options=options,
@@ -999,14 +1139,27 @@ class BatchEditView(discord.ui.View):
             )
             return
         await interaction.response.defer(ephemeral=True)
-        for tid in self.selected_task_ids:
-            db.update_task(tid, status=self.selected_status)
-        await sync_or_post_task_list_message(bot, self.channel_id)
-        tags = ", ".join(f"`#{i}`" for i in self.selected_task_ids)
-        await interaction.edit_original_response(
-            content=f"✏️ Updated **{len(self.selected_task_ids)}** task(s) to **{self.selected_status}**: {tags}",
-            view=None,
-        )
+        try:
+            for tid in self.selected_task_ids:
+                db.update_task(tid, status=self.selected_status)
+            updated = await sync_or_post_task_list_message(bot, self.channel_id)
+            tags = ", ".join(f"`#{i}`" for i in self.selected_task_ids)
+            if updated is None:
+                await interaction.edit_original_response(
+                    content=f"⚠️ Updated **{len(self.selected_task_ids)}** task(s) ({tags}) to **{self.selected_status}**, but failed to refresh the task list message.",
+                    view=None,
+                )
+                return
+            await interaction.edit_original_response(
+                content=f"✏️ Updated **{len(self.selected_task_ids)}** task(s) to **{self.selected_status}**: {tags}",
+                view=None,
+            )
+        except Exception:
+            logger.exception("Error in BatchEditView.save_status_btn for channel %s", self.channel_id)
+            await _send_interaction_error(
+                interaction,
+                "⚠️ Failed to save task status. Please try again.",
+            )
 
     @discord.ui.button(
         label="Edit Deadline / Title",
@@ -1046,14 +1199,34 @@ class ConfirmClearView(discord.ui.View):
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
         await interaction.response.defer(ephemeral=True)
-        db.clear_tasks(self.task_list_id)
-        await sync_or_post_task_list_message(bot, self.channel_id)
-        await interaction.edit_original_response(
-            content="🗑️ Task list cleared.", view=None
-        )
-        channel = await fetch_messageable(bot, self.channel_id)
-        if channel is not None:
-            await channel.send(f"Task List cleared by {interaction.user.mention}")
+        try:
+            db.clear_tasks(self.task_list_id)
+            updated = await sync_or_post_task_list_message(bot, self.channel_id)
+            if updated is None:
+                await interaction.edit_original_response(
+                    content="⚠️ Task list cleared, but failed to refresh the task list message. Try `/task sync`.",
+                    view=None,
+                )
+            else:
+                await interaction.edit_original_response(
+                    content="🗑️ Task list cleared.", view=None
+                )
+            channel = await fetch_messageable(bot, self.channel_id)
+            if channel is not None:
+                try:
+                    await channel.send(f"Task List cleared by {interaction.user.mention}")
+                except discord.DiscordException as exc:
+                    logger.warning(
+                        "Failed to post clear announcement in channel %s: %s",
+                        self.channel_id,
+                        exc,
+                    )
+        except Exception:
+            logger.exception("Error in ConfirmClearView.confirm_button for channel %s", self.channel_id)
+            await _send_interaction_error(
+                interaction,
+                "⚠️ Failed to clear task list. Please try again.",
+            )
 
     @discord.ui.button(
         label="Cancel",
@@ -1117,8 +1290,11 @@ class TaskListActionsView(discord.ui.View):
                 "There are no tasks in this thread yet.", ephemeral=True
             )
             return
+        content = "Select 1 or more tasks to update:"
+        if len(tasks_rows) > 25:
+            content += f"\n⚠️ Showing only the first **25** of **{len(tasks_rows)}** tasks (Discord dropdown limit)."
         await interaction.response.send_message(
-            "Select 1 or more tasks to update:",
+            content,
             view=BatchEditView(interaction.channel_id, tasks_rows),
             ephemeral=True,
         )
@@ -1148,8 +1324,11 @@ class TaskListActionsView(discord.ui.View):
                 "All tasks in this thread are already done!", ephemeral=True
             )
             return
+        content = "Select 1 or more tasks to mark as done:"
+        if len(open_tasks) > 25:
+            content += f"\n⚠️ Showing only the first **25** of **{len(open_tasks)}** open tasks (Discord dropdown limit)."
         await interaction.response.send_message(
-            "Select 1 or more tasks to mark as done:",
+            content,
             view=BatchDoneView(interaction.channel_id, open_tasks),
             ephemeral=True,
         )
@@ -1211,16 +1390,29 @@ class TaskGroup(app_commands.Group):
             return
 
         await interaction.response.defer(ephemeral=True)
-        owner_id = owner.id if owner else interaction.user.id
-        db.get_or_create_task_list(
-            guild_id=interaction.guild_id,
-            channel_id=interaction.channel_id,
-            owner_user_id=owner_id,
-        )
-        await sync_or_post_task_list_message(bot, interaction.channel_id)
-        await interaction.followup.send(
-            f"✅ Task list ready for <@{owner_id}> in this thread.", ephemeral=True
-        )
+        try:
+            owner_id = owner.id if owner else interaction.user.id
+            db.get_or_create_task_list(
+                guild_id=interaction.guild_id,
+                channel_id=interaction.channel_id,
+                owner_user_id=owner_id,
+            )
+            updated = await sync_or_post_task_list_message(bot, interaction.channel_id)
+            if updated is None:
+                await interaction.followup.send(
+                    "⚠️ Task list initialized, but failed to post/update the message. Check bot permissions and try `/task sync`.",
+                    ephemeral=True,
+                )
+                return
+            await interaction.followup.send(
+                f"✅ Task list ready for <@{owner_id}> in this thread.", ephemeral=True
+            )
+        except Exception:
+            logger.exception("Error in /task init for channel %s", interaction.channel_id)
+            await _send_interaction_error(
+                interaction,
+                "⚠️ Failed to initialize task list. Please try again.",
+            )
 
     @app_commands.command(
         name="add",
@@ -1277,8 +1469,11 @@ class TaskGroup(app_commands.Group):
                 "There are no tasks in this thread yet.", ephemeral=True
             )
             return
+        content = "Select 1 or more tasks to update:"
+        if len(tasks_rows) > 25:
+            content += f"\n⚠️ Showing only the first **25** of **{len(tasks_rows)}** tasks (Discord dropdown limit)."
         await interaction.response.send_message(
-            "Select 1 or more tasks to update:",
+            content,
             view=BatchEditView(interaction.channel_id, tasks_rows),
             ephemeral=True,
         )
@@ -1304,8 +1499,11 @@ class TaskGroup(app_commands.Group):
                 "All tasks in this thread are already done!", ephemeral=True
             )
             return
+        content = "Select 1 or more tasks to mark as done:"
+        if len(open_tasks) > 25:
+            content += f"\n⚠️ Showing only the first **25** of **{len(open_tasks)}** open tasks (Discord dropdown limit)."
         await interaction.response.send_message(
-            "Select 1 or more tasks to mark as done:",
+            content,
             view=BatchDoneView(interaction.channel_id, open_tasks),
             ephemeral=True,
         )
@@ -1328,16 +1526,29 @@ class TaskGroup(app_commands.Group):
             return
 
         await interaction.response.defer(ephemeral=True)
-        deleted = db.delete_task(task_id, task_list["id"])
-        if not deleted:
+        try:
+            deleted = db.delete_task(task_id, task_list["id"])
+            if not deleted:
+                await interaction.followup.send(
+                    f"Task `#{task_id}` not found in this thread.", ephemeral=True
+                )
+                return
+            updated = await sync_or_post_task_list_message(bot, interaction.channel_id)
+            if updated is None:
+                await interaction.followup.send(
+                    f"⚠️ Removed task `[#{task_id}]`, but failed to refresh the task list message. Try `/task sync`.",
+                    ephemeral=True,
+                )
+                return
             await interaction.followup.send(
-                f"Task `#{task_id}` not found in this thread.", ephemeral=True
+                f"🗑️ Removed task `[#{task_id}]`.", ephemeral=True
             )
-            return
-        await sync_or_post_task_list_message(bot, interaction.channel_id)
-        await interaction.followup.send(
-            f"🗑️ Removed task `[#{task_id}]`.", ephemeral=True
-        )
+        except Exception:
+            logger.exception("Error in /task remove for channel %s", interaction.channel_id)
+            await _send_interaction_error(
+                interaction,
+                "⚠️ Failed to remove task. Please try again.",
+            )
 
     @app_commands.command(
         name="bump",
@@ -1345,20 +1556,40 @@ class TaskGroup(app_commands.Group):
     )
     async def bump_list(self, interaction: discord.Interaction) -> None:
         if not interaction.channel_id:
-            return
-        task_list = db.get_task_list_by_channel(interaction.channel_id)
-        if not task_list:
             await interaction.response.send_message(
-                "No task list found in this thread. Use `/task init` first.",
+                "This command can only be used inside a server channel or thread.",
                 ephemeral=True,
             )
             return
 
         await interaction.response.defer(ephemeral=True)
-        await sync_or_post_task_list_message(bot, interaction.channel_id, bump=True)
-        await interaction.followup.send(
-            "📌 Bumped the task list to the bottom of the thread.", ephemeral=True
-        )
+        try:
+            task_list = db.get_task_list_by_channel(interaction.channel_id)
+            if not task_list:
+                await interaction.followup.send(
+                    "No task list found in this thread. Use `/task init` first.",
+                    ephemeral=True,
+                )
+                return
+
+            sent = await sync_or_post_task_list_message(
+                bot, interaction.channel_id, bump=True
+            )
+            if sent is None:
+                await interaction.followup.send(
+                    "⚠️ Failed to bump the task list. Check bot permissions and try again.",
+                    ephemeral=True,
+                )
+                return
+            await interaction.followup.send(
+                "📌 Bumped the task list to the bottom of the thread.", ephemeral=True
+            )
+        except Exception:
+            logger.exception("Error in /task bump for channel %s", interaction.channel_id)
+            await _send_interaction_error(
+                interaction,
+                "⚠️ Failed to bump the task list. Please try again.",
+            )
 
     @app_commands.command(
         name="link_message",
@@ -1369,6 +1600,10 @@ class TaskGroup(app_commands.Group):
         self, interaction: discord.Interaction, message_id: str
     ) -> None:
         if not interaction.guild_id or not interaction.channel_id:
+            await interaction.response.send_message(
+                "This command can only be used inside a server channel or thread.",
+                ephemeral=True,
+            )
             return
         try:
             msg_id_int = int(message_id.strip())
@@ -1378,41 +1613,58 @@ class TaskGroup(app_commands.Group):
             )
             return
 
-        channel = await fetch_messageable(bot, interaction.channel_id)
-        if channel is None:
-            await interaction.response.send_message(
-                "Could not access this thread/channel.", ephemeral=True
-            )
-            return
-
+        await interaction.response.defer(ephemeral=True)
         try:
-            msg = await channel.fetch_message(msg_id_int)
-        except discord.DiscordException:
-            await interaction.response.send_message(
-                "Could not find that message ID in this thread.", ephemeral=True
-            )
-            return
+            channel = await fetch_messageable(bot, interaction.channel_id)
+            if channel is None:
+                await interaction.followup.send(
+                    "Could not access this thread/channel.", ephemeral=True
+                )
+                return
 
-        parsed = parse_user_task_message(msg.content)
-        if not parsed:
-            await interaction.response.send_message(
-                "No task lines detected in that message. Start lines with `🟦`, `🟨`, `🟩`, or `- [ ]`.",
+            try:
+                msg = await channel.fetch_message(msg_id_int)
+            except discord.DiscordException:
+                await interaction.followup.send(
+                    "Could not find that message ID in this thread.", ephemeral=True
+                )
+                return
+
+            parsed = parse_user_task_message(msg.content)
+            if not parsed:
+                await interaction.followup.send(
+                    "No task lines detected in that message. Start lines with `🟦`, `🟨`, `🟩`, or `- [ ]`.",
+                    ephemeral=True,
+                )
+                return
+
+            task_list = db.get_or_create_task_list(
+                guild_id=interaction.guild_id,
+                channel_id=interaction.channel_id,
+                owner_user_id=msg.author.id,
+            )
+            db.link_user_message(task_list["id"], msg.id)
+            db.sync_tasks_from_parsed(task_list["id"], parsed)
+            updated = await sync_or_post_task_list_message(
+                bot, interaction.channel_id, channel=channel
+            )
+            if updated is None:
+                await interaction.followup.send(
+                    f"⚠️ Linked message `{msg.id}` ({len(parsed)} tasks synced), "
+                    "but failed to refresh the task list message. Try `/task sync`.",
+                    ephemeral=True,
+                )
+                return
+            await interaction.followup.send(
+                f"🔗 Linked message `{msg.id}` ({len(parsed)} tasks synced).",
                 ephemeral=True,
             )
-            return
-
-        await interaction.response.defer(ephemeral=True)
-        task_list = db.get_or_create_task_list(
-            guild_id=interaction.guild_id,
-            channel_id=interaction.channel_id,
-            owner_user_id=msg.author.id,
-        )
-        db.link_user_message(task_list["id"], msg.id)
-        db.sync_tasks_from_parsed(task_list["id"], parsed)
-        await sync_or_post_task_list_message(bot, interaction.channel_id)
-        await interaction.followup.send(
-            f"🔗 Linked message `{msg.id}` ({len(parsed)} tasks synced).", ephemeral=True
-        )
+        except Exception:
+            logger.exception("Error in /task link_message for channel %s", interaction.channel_id)
+            await _send_interaction_error(
+                interaction,
+                "⚠️ Failed to link message. Please try again.",
+            )
 
     @app_commands.command(
         name="sync",
@@ -1420,27 +1672,67 @@ class TaskGroup(app_commands.Group):
     )
     async def sync_now(self, interaction: discord.Interaction) -> None:
         if not interaction.channel_id:
-            return
-        task_list = db.get_task_list_by_channel(interaction.channel_id)
-        if not task_list:
             await interaction.response.send_message(
-                "No task list found in this thread.", ephemeral=True
+                "This command can only be used inside a server channel or thread.",
+                ephemeral=True,
             )
             return
 
         await interaction.response.defer(ephemeral=True)
-        if task_list.get("linked_user_message_id"):
+        try:
+            task_list = db.get_task_list_by_channel(interaction.channel_id)
+            if not task_list:
+                await interaction.followup.send(
+                    "No task list found in this thread.", ephemeral=True
+                )
+                return
+
             channel = await fetch_messageable(bot, interaction.channel_id)
-            if channel:
+            if channel is None:
+                await interaction.followup.send(
+                    "⚠️ Could not access this thread/channel to sync the task list.",
+                    ephemeral=True,
+                )
+                return
+
+            linked_warning = ""
+            if task_list.get("linked_user_message_id"):
                 try:
-                    msg = await channel.fetch_message(task_list["linked_user_message_id"])
+                    msg = await channel.fetch_message(
+                        task_list["linked_user_message_id"]
+                    )
                     parsed = parse_user_task_message(msg.content)
                     if parsed:
                         db.sync_tasks_from_parsed(task_list["id"], parsed)
-                except discord.DiscordException:
-                    pass
-        await sync_or_post_task_list_message(bot, interaction.channel_id)
-        await interaction.followup.send("🔄 Task list synced!", ephemeral=True)
+                except discord.DiscordException as exc:
+                    logger.warning(
+                        "Failed to fetch linked message %s in channel %s: %s",
+                        task_list["linked_user_message_id"],
+                        interaction.channel_id,
+                        exc,
+                    )
+                    linked_warning = (
+                        f"\n⚠️ Could not fetch linked message `{task_list['linked_user_message_id']}`: {exc}"
+                    )
+
+            updated = await sync_or_post_task_list_message(
+                bot, interaction.channel_id, channel=channel
+            )
+            if updated is None:
+                await interaction.followup.send(
+                    f"⚠️ Failed to sync the task list message. Check bot permissions and try again.{linked_warning}",
+                    ephemeral=True,
+                )
+                return
+            await interaction.followup.send(
+                f"🔄 Task list synced!{linked_warning}", ephemeral=True
+            )
+        except Exception:
+            logger.exception("Error in /task sync for channel %s", interaction.channel_id)
+            await _send_interaction_error(
+                interaction,
+                "⚠️ Failed to sync the task list. Please try again.",
+            )
 
     @remove_task.autocomplete("task_id")
     async def task_id_autocomplete(
@@ -1472,45 +1764,52 @@ async def meeting_scheduler_loop() -> None:
     meetings = db.list_active_meetings()
 
     for m in meetings:
-        meeting_dt = from_utc_iso_to_manila(m["next_run_at"])
-        channel = await fetch_messageable(bot, m["channel_id"])
-        mentions = format_role_mentions(m.get("mention_role_ids"), m["guild_id"])
+        try:
+            meeting_dt = from_utc_iso_to_manila(m["next_run_at"])
+            channel = await fetch_messageable(bot, m["channel_id"])
+            mentions = format_role_mentions(m.get("mention_role_ids"), m["guild_id"])
 
-        # 1. Morning ping around 8:00 AM PHT on the day of the meeting
-        if (
-            meeting_dt.date() == now.date()
-            and now.time() >= time(8, 0)
-            and now < meeting_dt
-            and m.get("morning_ping_date") != today_str
-        ):
-            if channel:
-                unix_ts = int(meeting_dt.timestamp())
-                notes_line = f"\n📝 {m['notes']}" if m.get("notes") else ""
-                await channel.send(
-                    f"{mentions} 📅 **Meeting Today:** **{m['title']}**\n"
-                    f"🕒 `{meeting_dt.strftime('%m/%d/%y %I:%M %p')} PHT` (<t:{unix_ts}:R>){notes_line}"
-                )
-            db.mark_meeting_morning_ping(m["id"], today_str)
+            # 1. Morning ping around 8:00 AM PHT on the day of the meeting
+            if (
+                meeting_dt.date() == now.date()
+                and now.time() >= time(8, 0)
+                and now < meeting_dt
+                and m.get("morning_ping_date") != today_str
+            ):
+                if channel:
+                    unix_ts = int(meeting_dt.timestamp())
+                    notes_line = f"\n📝 {m['notes']}" if m.get("notes") else ""
+                    await channel.send(
+                        f"{mentions} 📅 **Meeting Today:** **{m['title']}**\n"
+                        f"🕒 `{meeting_dt.strftime('%m/%d/%y %I:%M %p')} PHT` (<t:{unix_ts}:R>){notes_line}"
+                    )
+                db.mark_meeting_morning_ping(m["id"], today_str)
 
-        # 2. Five-minute warning ping
-        seconds_left = (meeting_dt - now).total_seconds()
-        if 0 <= seconds_left <= 300 and m.get("five_min_ping_at") != m["next_run_at"]:
-            if channel:
-                notes_line = f"\n📝 {m['notes']}" if m.get("notes") else ""
-                await channel.send(
-                    f"{mentions} ⏰ **Starting in 5 minutes:** **{m['title']}**! Please start joining.{notes_line}"
-                )
-            db.mark_meeting_five_min_ping(m["id"], m["next_run_at"])
+            # 2. Five-minute warning ping
+            seconds_left = (meeting_dt - now).total_seconds()
+            if 0 <= seconds_left <= 300 and m.get("five_min_ping_at") != m["next_run_at"]:
+                if channel:
+                    notes_line = f"\n📝 {m['notes']}" if m.get("notes") else ""
+                    await channel.send(
+                        f"{mentions} ⏰ **Starting in 5 minutes:** **{m['title']}**! Please start joining.{notes_line}"
+                    )
+                db.mark_meeting_five_min_ping(m["id"], m["next_run_at"])
 
-        # 3. Advance recurring meeting or deactivate one-off once past start time
-        if now > meeting_dt:
-            if m["meeting_type"] == "once":
-                db.advance_or_deactivate_meeting(m["id"], None)
-            else:
-                next_dt = meeting_dt
-                while next_dt <= now:
-                    next_dt = advance_recurring_datetime(next_dt, m["recurrence_rule"])
-                db.advance_or_deactivate_meeting(m["id"], to_utc_iso(next_dt))
+            # 3. Advance recurring meeting or deactivate one-off once past start time
+            if now > meeting_dt:
+                if m["meeting_type"] == "once":
+                    db.advance_or_deactivate_meeting(m["id"], None)
+                else:
+                    next_dt = meeting_dt
+                    while next_dt <= now:
+                        next_dt = advance_recurring_datetime(next_dt, m["recurrence_rule"])
+                    db.advance_or_deactivate_meeting(m["id"], to_utc_iso(next_dt))
+        except Exception:
+            logger.exception(
+                "Error processing meeting #%s in channel %s",
+                m.get("id"),
+                m.get("channel_id"),
+            )
 
 
 @tasks.loop(minutes=5)
@@ -1529,57 +1828,85 @@ async def task_deadline_ping_loop() -> None:
     for t in due_tasks:
         from datetime import date as _date
 
-        due_date = _date.fromisoformat(t["deadline"])
-        days_left = (due_date - today).days
-        key = (t["channel_id"], t["owner_user_id"])
+        try:
+            due_date = _date.fromisoformat(t["deadline"])
+            days_left = (due_date - today).days
+            key = (t["channel_id"], t["owner_user_id"])
 
-        if days_left == 3 and not t["ping_3d_sent"]:
-            grouped_3d.setdefault(key, []).append(t)
-        elif days_left == 0 and not t["ping_0d_sent"]:
-            grouped_0d.setdefault(key, []).append(t)
+            if days_left == 3 and not t["ping_3d_sent"]:
+                grouped_3d.setdefault(key, []).append(t)
+            elif days_left == 0 and not t["ping_0d_sent"]:
+                grouped_0d.setdefault(key, []).append(t)
+        except Exception:
+            logger.exception("Error evaluating deadline reminder for task #%s", t.get("id"))
 
     for (channel_id, owner_id), items in grouped_3d.items():
-        channel = await fetch_messageable(bot, channel_id)
-        if channel:
-            bullets = "\n".join(
-                f"• `[#{i['id']}]` **{i['title']}** (due `{format_display_date(i['deadline'])}`)"
-                for i in items
+        try:
+            channel = await fetch_messageable(bot, channel_id)
+            if channel:
+                bullets = "\n".join(
+                    f"• `[#{i['id']}]` **{i['title']}** (due `{format_display_date(i['deadline'])}`)"
+                    for i in items
+                )
+                await channel.send(
+                    f"⏳ <@{owner_id}>, reminder — these task(s) are due in **3 days**. Please complete them:\n{bullets}"
+                )
+            for i in items:
+                db.mark_task_ping_sent(i["id"], "3d")
+        except Exception:
+            logger.exception(
+                "Error sending 3d deadline reminder in channel %s for owner %s",
+                channel_id,
+                owner_id,
             )
-            await channel.send(
-                f"⏳ <@{owner_id}>, reminder — these task(s) are due in **3 days**. Please complete them:\n{bullets}"
-            )
-        for i in items:
-            db.mark_task_ping_sent(i["id"], "3d")
 
     for (channel_id, owner_id), items in grouped_0d.items():
-        channel = await fetch_messageable(bot, channel_id)
-        if channel:
-            bullets = "\n".join(
-                f"• `[#{i['id']}]` **{i['title']}** (due today `{format_display_date(i['deadline'])}`)"
-                for i in items
+        try:
+            channel = await fetch_messageable(bot, channel_id)
+            if channel:
+                bullets = "\n".join(
+                    f"• `[#{i['id']}]` **{i['title']}** (due today `{format_display_date(i['deadline'])}`)"
+                    for i in items
+                )
+                await channel.send(
+                    f"🚨 <@{owner_id}>, these task(s) are **due today**:\n{bullets}"
+                )
+            for i in items:
+                db.mark_task_ping_sent(i["id"], "0d")
+        except Exception:
+            logger.exception(
+                "Error sending 0d deadline reminder in channel %s for owner %s",
+                channel_id,
+                owner_id,
             )
-            await channel.send(
-                f"🚨 <@{owner_id}>, these task(s) are **due today**:\n{bullets}"
-            )
-        for i in items:
-            db.mark_task_ping_sent(i["id"], "0d")
 
 
 @tasks.loop(minutes=30)
 async def task_list_refresh_loop() -> None:
     """Every 30 minutes, sync any linked user-edited messages and refresh square colors."""
     for tl in db.get_all_task_lists():
-        if tl.get("linked_user_message_id"):
+        try:
             channel = await fetch_messageable(bot, tl["channel_id"])
-            if channel:
+            if channel is None:
+                continue
+            if tl.get("linked_user_message_id"):
                 try:
                     msg = await channel.fetch_message(tl["linked_user_message_id"])
                     parsed = parse_user_task_message(msg.content)
                     if parsed:
                         db.sync_tasks_from_parsed(tl["id"], parsed)
-                except discord.DiscordException:
-                    pass
-        await sync_or_post_task_list_message(bot, tl["channel_id"])
+                except discord.DiscordException as exc:
+                    logger.warning(
+                        "Failed to fetch linked message %s in channel %s during refresh: %s",
+                        tl["linked_user_message_id"],
+                        tl["channel_id"],
+                        exc,
+                    )
+            await sync_or_post_task_list_message(bot, tl["channel_id"], channel=channel)
+        except Exception:
+            logger.exception(
+                "Error refreshing task list in channel %s", tl.get("channel_id")
+            )
 
 
 @meeting_scheduler_loop.before_loop

@@ -1,12 +1,15 @@
 from datetime import date
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
 from db import Database
 from logic import (
+    DISCORD_MAX_MESSAGE_LENGTH,
     LEGEND_SEPARATOR,
     MANILA_TZ,
+    ParsedTaskLine,
     SQUARE_BLOCKED,
     SQUARE_DONE,
     SQUARE_DUE_SOON,
@@ -140,6 +143,76 @@ class LogicTests(unittest.TestCase):
         self.assertEqual(parsed[3].status, "done")
         self.assertEqual(parsed[3].title, "Setup repo")
 
+    def test_render_task_list_message_truncates_over_limit(self) -> None:
+        today = date(2026, 12, 23)
+        tasks = [
+            {
+                "id": i,
+                "title": f"Task number {i} with a reasonably long description",
+                "status": "todo",
+                "deadline": "2026-12-30",
+            }
+            for i in range(1, 51)
+        ]
+        msg = render_task_list_message(owner_user_id=123456, tasks=tasks, today=today)
+        self.assertLessEqual(len(msg), DISCORD_MAX_MESSAGE_LENGTH)
+        self.assertIn("more task(s)", msg)
+        self.assertIn("(showing ", msg)
+        self.assertIn(" of 50)", msg)
+
+    def test_render_task_list_message_truncates_single_long_task(self) -> None:
+        today = date(2026, 12, 23)
+        single = render_task_list_message(
+            owner_user_id=123456,
+            tasks=[{"id": 1, "title": "A" * 2500, "status": "todo", "deadline": None}],
+            today=today,
+        )
+        self.assertLessEqual(len(single), DISCORD_MAX_MESSAGE_LENGTH)
+        self.assertIn("…", single)
+
+        two_tasks = render_task_list_message(
+            owner_user_id=123456,
+            tasks=[
+                {"id": 1, "title": "A" * 2500, "status": "todo", "deadline": None},
+                {"id": 2, "title": "Second task", "status": "todo", "deadline": None},
+            ],
+            today=today,
+        )
+        self.assertLessEqual(len(two_tasks), DISCORD_MAX_MESSAGE_LENGTH)
+        self.assertIn("…", two_tasks)
+        self.assertIn("... and 1 more task(s) (showing 1 of 2)", two_tasks)
+
+    def test_round_trip_render_and_parse_task_lines(self) -> None:
+        today = date(2026, 12, 23)
+        tasks = [
+            {"id": 1, "title": "Plan sprint", "status": "todo", "deadline": "2026-12-30"},
+            {"id": 2, "title": "Build API", "status": "in_progress", "deadline": "2026-12-28"},
+            {"id": 3, "title": "Wait on keys", "status": "blocked", "deadline": None},
+            {"id": 4, "title": "Ship v1", "status": "done", "deadline": "2026-12-21"},
+            {"id": 5, "title": "Clean repo", "status": "done", "deadline": None},
+        ]
+        rendered = render_task_list_message(owner_user_id=123456, tasks=tasks, today=today)
+        body = rendered.split(LEGEND_SEPARATOR, 1)[1]
+        parsed = parse_user_task_message(body)
+
+        self.assertEqual(
+            parsed,
+            [
+                ParsedTaskLine(title="Plan sprint", status="todo", deadline="2026-12-30", task_id=1),
+                ParsedTaskLine(title="Build API", status="in_progress", deadline="2026-12-28", task_id=2),
+                ParsedTaskLine(title="Wait on keys", status="blocked", deadline=None, task_id=3),
+                ParsedTaskLine(title="Ship v1", status="done", deadline="2026-12-21", task_id=4),
+                ParsedTaskLine(title="Clean repo", status="done", deadline=None, task_id=5),
+            ],
+        )
+
+        # Full-line strikethrough wrapping the deadline should also parse cleanly.
+        wrapped = parse_user_task_message(f"{SQUARE_DONE} `[#9]` ~~Ship docs — due `12/21/26`~~")
+        self.assertEqual(
+            wrapped,
+            [ParsedTaskLine(title="Ship docs", status="done", deadline="2026-12-21", task_id=9)],
+        )
+
 
 class DatabaseTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -208,6 +281,37 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(removed, 2)
         self.assertEqual(self.db.get_tasks_for_list(tl["id"]), [])
         self.assertEqual(self.db.clear_tasks(tl["id"]), 0)
+
+    def test_sync_tasks_from_parsed_rolls_back_on_error(self) -> None:
+        tl = self.db.get_or_create_task_list(
+            guild_id=1, channel_id=557, owner_user_id=779
+        )
+        t1 = self.db.add_task(task_list_id=tl["id"], title="Keep A", status="todo")
+        t2 = self.db.add_task(task_list_id=tl["id"], title="Keep B", status="in_progress")
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.sync_tasks_from_parsed(
+                tl["id"],
+                [
+                    ParsedTaskLine(title="Updated A", status="done", deadline=None, task_id=t1),
+                    ParsedTaskLine(title="New Task", status="todo", deadline=None, task_id=None),
+                    ParsedTaskLine(title="Bad Task", status="invalid_status", deadline=None, task_id=None),
+                ],
+            )
+
+        rows = {r["id"]: r for r in self.db.get_tasks_for_list(tl["id"])}
+        self.assertEqual(set(rows.keys()), {t1, t2})
+        self.assertEqual(rows[t1]["title"], "Keep A")
+        self.assertEqual(rows[t1]["status"], "todo")
+        self.assertEqual(rows[t2]["title"], "Keep B")
+        self.assertEqual(rows[t2]["status"], "in_progress")
+
+    def test_connect_sets_busy_timeout_and_wal(self) -> None:
+        with self.db.connect() as conn:
+            busy_timeout = conn.execute("PRAGMA busy_timeout;").fetchone()[0]
+            journal_mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+        self.assertEqual(busy_timeout, 5000)
+        self.assertEqual(str(journal_mode).lower(), "wal")
 
 
 if __name__ == "__main__":
