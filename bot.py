@@ -1031,6 +1031,42 @@ class BatchEditView(discord.ui.View):
         )
 
 
+class ConfirmClearView(discord.ui.View):
+    def __init__(self, channel_id: int, task_list_id: int) -> None:
+        super().__init__(timeout=60)
+        self.channel_id = channel_id
+        self.task_list_id = task_list_id
+
+    @discord.ui.button(
+        label="Confirm Clear",
+        emoji="🗑️",
+        style=discord.ButtonStyle.danger,
+    )
+    async def confirm_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        db.clear_tasks(self.task_list_id)
+        await sync_or_post_task_list_message(bot, self.channel_id)
+        await interaction.edit_original_response(
+            content="🗑️ Task list cleared.", view=None
+        )
+        channel = await fetch_messageable(bot, self.channel_id)
+        if channel is not None:
+            await channel.send(f"Task List cleared by {interaction.user.mention}")
+
+    @discord.ui.button(
+        label="Cancel",
+        style=discord.ButtonStyle.secondary,
+    )
+    async def cancel_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await interaction.response.edit_message(
+            content="Clear cancelled. No tasks were deleted.", view=None
+        )
+
+
 class TaskListActionsView(discord.ui.View):
     def __init__(self) -> None:
         super().__init__(timeout=None)
@@ -1141,11 +1177,10 @@ class TaskListActionsView(discord.ui.View):
                 "There are no tasks in this thread to clear.", ephemeral=True
             )
             return
-        await interaction.response.defer()
-        db.clear_tasks(task_list["id"])
-        await sync_or_post_task_list_message(bot, interaction.channel_id)
-        await interaction.followup.send(
-            f"Task List cleared by {interaction.user.mention}"
+        await interaction.response.send_message(
+            f"⚠️ Are you sure you want to clear all **{len(tasks_rows)}** task(s) from this list? This cannot be undone.",
+            view=ConfirmClearView(interaction.channel_id, task_list["id"]),
+            ephemeral=True,
         )
 
 
