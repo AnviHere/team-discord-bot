@@ -1088,7 +1088,7 @@ class TaskListActionsView(discord.ui.View):
         )
 
     @discord.ui.button(
-        label="Done",
+        label="Mark Done",
         emoji="✅",
         style=discord.ButtonStyle.success,
         custom_id="task_list:done",
@@ -1116,6 +1116,36 @@ class TaskListActionsView(discord.ui.View):
             "Select 1 or more tasks to mark as done:",
             view=BatchDoneView(interaction.channel_id, open_tasks),
             ephemeral=True,
+        )
+
+    @discord.ui.button(
+        label="Clear",
+        emoji="🗑️",
+        style=discord.ButtonStyle.danger,
+        custom_id="task_list:clear",
+    )
+    async def clear_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not interaction.channel_id:
+            return
+        task_list = db.get_task_list_by_channel(interaction.channel_id)
+        if not task_list:
+            await interaction.response.send_message(
+                "No task list found in this thread.", ephemeral=True
+            )
+            return
+        tasks_rows = db.get_tasks_for_list(task_list["id"])
+        if not tasks_rows:
+            await interaction.response.send_message(
+                "There are no tasks in this thread to clear.", ephemeral=True
+            )
+            return
+        await interaction.response.defer()
+        db.clear_tasks(task_list["id"])
+        await sync_or_post_task_list_message(bot, interaction.channel_id)
+        await interaction.followup.send(
+            f"Task List cleared by {interaction.user.mention}"
         )
 
 

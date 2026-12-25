@@ -384,6 +384,14 @@ class Database:
             )
             return cur.rowcount > 0
 
+    def clear_tasks(self, task_list_id: int) -> int:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM tasks WHERE task_list_id = ?",
+                (task_list_id,),
+            )
+            return cur.rowcount
+
     def sync_tasks_from_parsed(
         self, task_list_id: int, parsed_items: list[ParsedTaskLine]
     ) -> None:

@@ -196,6 +196,19 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(t2["ping_3d_sent"], 0)
         self.assertEqual(t2["deadline"], "2026-12-29")
 
+    def test_clear_tasks(self) -> None:
+        tl = self.db.get_or_create_task_list(
+            guild_id=1, channel_id=556, owner_user_id=778
+        )
+        self.db.add_task(task_list_id=tl["id"], title="Task A")
+        self.db.add_task(task_list_id=tl["id"], title="Task B")
+        self.assertEqual(len(self.db.get_tasks_for_list(tl["id"])), 2)
+
+        removed = self.db.clear_tasks(tl["id"])
+        self.assertEqual(removed, 2)
+        self.assertEqual(self.db.get_tasks_for_list(tl["id"]), [])
+        self.assertEqual(self.db.clear_tasks(tl["id"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
