@@ -87,8 +87,10 @@ def _has_expected_task_list_buttons(
 ) -> bool:
     expected = [
         (child.custom_id, child.label, bool(child.disabled))
-        for child in view.children
-        if isinstance(child, discord.ui.Button)
+        for child in sorted(
+            (c for c in view.children if isinstance(c, discord.ui.Button)),
+            key=lambda c: c.row if c.row is not None else 0,
+        )
     ]
     actual = [
         (
@@ -1321,7 +1323,7 @@ class TaskListActionsView(discord.ui.View):
                 emoji="◀️",
                 style=discord.ButtonStyle.secondary,
                 custom_id="task_list:prev",
-                row=1,
+                row=0,
                 disabled=(current_page <= 1),
             )
             prev_btn.callback = self._make_page_callback(-1)
@@ -1330,7 +1332,7 @@ class TaskListActionsView(discord.ui.View):
                 label=page_label[:80],
                 style=discord.ButtonStyle.secondary,
                 custom_id="task_list:page",
-                row=1,
+                row=0,
                 disabled=True,
             )
 
@@ -1339,7 +1341,7 @@ class TaskListActionsView(discord.ui.View):
                 emoji="▶️",
                 style=discord.ButtonStyle.secondary,
                 custom_id="task_list:next",
-                row=1,
+                row=0,
                 disabled=(current_page >= self.total_pages),
             )
             next_btn.callback = self._make_page_callback(1)
@@ -1412,6 +1414,7 @@ class TaskListActionsView(discord.ui.View):
         emoji="➕",
         style=discord.ButtonStyle.primary,
         custom_id="task_list:add",
+        row=1,
     )
     async def add_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -1435,6 +1438,7 @@ class TaskListActionsView(discord.ui.View):
         emoji="✏️",
         style=discord.ButtonStyle.secondary,
         custom_id="task_list:update",
+        row=1,
     )
     async def update_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -1467,6 +1471,7 @@ class TaskListActionsView(discord.ui.View):
         emoji="✅",
         style=discord.ButtonStyle.success,
         custom_id="task_list:done",
+        row=1,
     )
     async def done_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -1501,6 +1506,7 @@ class TaskListActionsView(discord.ui.View):
         emoji="🗑️",
         style=discord.ButtonStyle.danger,
         custom_id="task_list:clear",
+        row=1,
     )
     async def clear_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
