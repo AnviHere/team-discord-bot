@@ -16,8 +16,8 @@ A lightweight Discord bot (Python + `discord.py` + SQLite) built to run on a fre
 ### 2. Thread Task Lists with Colored Square Legend
 Designed for teams where **each member has their own thread**:
 - Every task list displays a **Task Status Legend** at the top:
-  - 🟥 **Overdue** (past deadline)
-  - 🟧 **Due Soon** (due today or within 3 days)
+  - 💀 **Overdue** (past deadline)
+  - ‼️ **Due Soon** (due today or within 3 days)
   - 🟨 **In Progress**
   - 🟦 **To Do**
   - 🟩 **Done**
@@ -29,7 +29,7 @@ Designed for teams where **each member has their own thread**:
   - `/task remove` — Delete a task **instantly**.
   - `/task bump` — Repost the task list so it appears as the **latest message** in the thread.
 - **30-Minute Refresh + Optional Manual Message Sync:**
-  - Every **30 minutes**, the bot automatically refreshes square colors (e.g., `🟦` turns `🟧` 3 days before deadline and `🟥` if overdue).
+  - Every **30 minutes**, the bot automatically refreshes square colors (e.g., `🟦` turns `‼️` 3 days before deadline and `💀` if overdue).
   - If someone prefers editing their **own** message in the thread, run `/task link_message <message_id>` once. Editing that message (using `🟦`/`🟨`/`🟩` or `- [ ]`/`- [x]` with optional `| YYYY-MM-DD`) syncs immediately on edit and every 30 minutes.
 - **Automatic Task Deadline Pings:**
   - **3 days before deadline** (at 8:00 AM PHT): pings the thread owner to complete the task.

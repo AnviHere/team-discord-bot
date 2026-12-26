@@ -13,8 +13,8 @@ UTC_TZ = ZoneInfo("UTC")
 VALID_FREQUENCIES = ("daily", "weekly", "biweekly", "monthly")
 VALID_STATUSES = ("todo", "in_progress", "blocked", "done")
 
-SQUARE_OVERDUE = "🟥"
-SQUARE_DUE_SOON = "🟧"
+SQUARE_OVERDUE = "💀"
+SQUARE_DUE_SOON = "‼️"
 SQUARE_IN_PROGRESS = "🟨"
 SQUARE_TODO = "🟦"
 SQUARE_BLOCKED = "🟪"
@@ -35,6 +35,8 @@ STATUS_LEGEND = (
 _SQUARE_TO_STATUS = {
     SQUARE_OVERDUE: "todo",
     SQUARE_DUE_SOON: "todo",
+    "🟥": "todo",
+    "🟧": "todo",
     SQUARE_IN_PROGRESS: "in_progress",
     SQUARE_TODO: "todo",
     SQUARE_BLOCKED: "blocked",
@@ -47,7 +49,7 @@ DISCORD_MAX_MESSAGE_LENGTH = 2000
 TASKS_PER_PAGE = 10
 
 _LINE_PATTERN = re.compile(
-    r"^\s*(?P<square>[🟥🟧🟨🟦🟪🟩])\s*(?:`?\[(?:#)?(?P<id>\d+)\]`?\s*)?(?P<rest>.+?)\s*$"
+    r"^\s*(?P<square>💀|‼️|🟥|🟧|🟨|🟦|🟪|🟩)\s*(?:`?\[(?:#)?(?P<id>\d+)\]`?\s*)?(?P<rest>.+?)\s*$"
 )
 _CHECKBOX_PATTERN = re.compile(
     r"^\s*[-*]\s*\[(?P<mark>[ xX])\]\s*(?P<rest>.+?)\s*$"

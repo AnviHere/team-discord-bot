@@ -39,6 +39,8 @@ class LogicTests(unittest.TestCase):
     def test_status_legend_is_one_color_per_line_with_blocked(self) -> None:
         lines = STATUS_LEGEND.splitlines()
         self.assertEqual(len(lines), 7)
+        self.assertEqual(SQUARE_OVERDUE, "💀")
+        self.assertEqual(SQUARE_DUE_SOON, "‼️")
         self.assertTrue(lines[1].startswith(SQUARE_OVERDUE))
         self.assertTrue(lines[2].startswith(SQUARE_DUE_SOON))
         self.assertTrue(lines[3].startswith(SQUARE_IN_PROGRESS))
