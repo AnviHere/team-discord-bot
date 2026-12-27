@@ -396,6 +396,50 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(busy_timeout, 5000)
         self.assertEqual(str(journal_mode).lower(), "wal")
 
+    def test_congrats_message_lifecycle_and_migration(self) -> None:
+        self.assertIsNone(self.db.get_task_list_congrats_message(999))
+        self.assertFalse(self.db.set_task_list_congrats_message(999, "Nice job!"))
+
+        self.db.get_or_create_task_list(guild_id=1, channel_id=999, owner_user_id=42)
+        self.assertIsNone(self.db.get_task_list_congrats_message(999))
+
+        self.assertTrue(self.db.set_task_list_congrats_message(999, "  Great work! 🎉  "))
+        self.assertEqual(self.db.get_task_list_congrats_message(999), "Great work! 🎉")
+
+        self.assertTrue(self.db.set_task_list_congrats_message(999, "Crushed it!"))
+        self.assertEqual(self.db.get_task_list_congrats_message(999), "Crushed it!")
+
+        self.assertTrue(self.db.set_task_list_congrats_message(999, None))
+        self.assertIsNone(self.db.get_task_list_congrats_message(999))
+
+        # Migration on a legacy task_lists table lacking congrats_message
+        legacy_path = Path(self.tmp.name) / "legacy.db"
+        conn = sqlite3.connect(legacy_path)
+        conn.execute(
+            """
+            CREATE TABLE task_lists (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL UNIQUE,
+                owner_user_id INTEGER NOT NULL,
+                bot_message_id INTEGER,
+                linked_user_message_id INTEGER,
+                last_rendered_hash TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO task_lists (guild_id, channel_id, owner_user_id) VALUES (1, 123, 456)"
+        )
+        conn.commit()
+        conn.close()
+
+        migrated = Database(legacy_path)
+        self.assertIsNone(migrated.get_task_list_congrats_message(123))
+        self.assertTrue(migrated.set_task_list_congrats_message(123, "Migrated congrats!"))
+        self.assertEqual(migrated.get_task_list_congrats_message(123), "Migrated congrats!")
+
 
 if __name__ == "__main__":
     unittest.main()

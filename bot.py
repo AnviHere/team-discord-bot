@@ -116,6 +116,25 @@ async def _send_interaction_error(
         logger.warning("Failed to send interaction error message: %s", exc)
 
 
+async def _send_task_congrats(channel_id: int, completed_count: int) -> None:
+    if completed_count <= 0:
+        return
+    msg = db.get_task_list_congrats_message(channel_id)
+    if not msg:
+        return
+    channel = await fetch_messageable(bot, channel_id)
+    if channel is None:
+        return
+    try:
+        await channel.send(msg[:2000])
+    except discord.DiscordException as exc:
+        logger.warning(
+            "Failed to send congratulation message in channel %s: %s",
+            channel_id,
+            exc,
+        )
+
+
 class TeamBot(commands.Bot):
     def __init__(self) -> None:
         intents = discord.Intents.default()
@@ -128,6 +147,7 @@ class TeamBot(commands.Bot):
         self.add_view(MeetingPanelView())
         self.tree.add_command(MeetingGroup())
         self.tree.add_command(TaskGroup())
+        self.tree.add_command(CongratulateGroup())
         await self.tree.sync()
         meeting_scheduler_loop.start()
         task_deadline_ping_loop.start()
@@ -984,7 +1004,11 @@ class BatchDoneSelect(discord.ui.Select):
         await interaction.response.defer(ephemeral=True)
         try:
             ids = [int(v) for v in self.values]
+            newly_done = 0
             for tid in ids:
+                prev = db.get_task(tid)
+                if prev and prev["status"] != "done":
+                    newly_done += 1
                 db.update_task(tid, status="done")
             updated = await sync_or_post_task_list_message(bot, self.channel_id)
             tags = ", ".join(f"`#{i}`" for i in ids)
@@ -993,11 +1017,12 @@ class BatchDoneSelect(discord.ui.Select):
                     content=f"⚠️ Marked **{len(ids)}** task(s) as done ({tags}), but failed to refresh the task list message.",
                     view=None,
                 )
-                return
-            await interaction.edit_original_response(
-                content=f"🟩 Marked **{len(ids)}** task(s) as done: {tags}",
-                view=None,
-            )
+            else:
+                await interaction.edit_original_response(
+                    content=f"🟩 Marked **{len(ids)}** task(s) as done: {tags}",
+                    view=None,
+                )
+            await _send_task_congrats(self.channel_id, newly_done)
         except Exception:
             logger.exception("Error in BatchDoneSelect.callback for channel %s", self.channel_id)
             await _send_interaction_error(
@@ -1078,7 +1103,12 @@ class BatchEditModal(discord.ui.Modal, title="Update Deadline / Title"):
 
         await interaction.response.defer(ephemeral=True)
         try:
+            newly_done = 0
             for tid in self.task_ids:
+                if self.selected_status == "done":
+                    prev = db.get_task(tid)
+                    if prev and prev["status"] != "done":
+                        newly_done += 1
                 db.update_task(
                     tid,
                     title=new_title,
@@ -1093,11 +1123,12 @@ class BatchEditModal(discord.ui.Modal, title="Update Deadline / Title"):
                     f"⚠️ Updated **{len(self.task_ids)}** task(s) ({tags}), but failed to refresh the task list message.",
                     ephemeral=True,
                 )
-                return
-            await interaction.followup.send(
-                f"✏️ Updated **{len(self.task_ids)}** task(s): {tags}",
-                ephemeral=True,
-            )
+            else:
+                await interaction.followup.send(
+                    f"✏️ Updated **{len(self.task_ids)}** task(s): {tags}",
+                    ephemeral=True,
+                )
+            await _send_task_congrats(self.channel_id, newly_done)
         except Exception:
             logger.exception("Error in BatchEditModal.on_submit for channel %s", self.channel_id)
             await _send_interaction_error(
@@ -1192,7 +1223,12 @@ class BatchEditView(discord.ui.View):
             return
         await interaction.response.defer(ephemeral=True)
         try:
+            newly_done = 0
             for tid in self.selected_task_ids:
+                if self.selected_status == "done":
+                    prev = db.get_task(tid)
+                    if prev and prev["status"] != "done":
+                        newly_done += 1
                 db.update_task(tid, status=self.selected_status)
             updated = await sync_or_post_task_list_message(bot, self.channel_id)
             tags = ", ".join(f"`#{i}`" for i in self.selected_task_ids)
@@ -1201,11 +1237,12 @@ class BatchEditView(discord.ui.View):
                     content=f"⚠️ Updated **{len(self.selected_task_ids)}** task(s) ({tags}) to **{self.selected_status}**, but failed to refresh the task list message.",
                     view=None,
                 )
-                return
-            await interaction.edit_original_response(
-                content=f"✏️ Updated **{len(self.selected_task_ids)}** task(s) to **{self.selected_status}**: {tags}",
-                view=None,
-            )
+            else:
+                await interaction.edit_original_response(
+                    content=f"✏️ Updated **{len(self.selected_task_ids)}** task(s) to **{self.selected_status}**: {tags}",
+                    view=None,
+                )
+            await _send_task_congrats(self.channel_id, newly_done)
         except Exception:
             logger.exception("Error in BatchEditView.save_status_btn for channel %s", self.channel_id)
             await _send_interaction_error(
@@ -1921,6 +1958,126 @@ class TaskGroup(app_commands.Group):
             if current.lower() in label.lower():
                 choices.append(app_commands.Choice(name=label[:100], value=t["id"]))
         return choices[:25]
+
+
+class CongratulateGroup(
+    app_commands.Group,
+    name="congratulate",
+    description="Set up a congratulation message when you finish a task.",
+):
+    @app_commands.command(
+        name="me",
+        description="Enable and set your congratulation message for completed tasks in this thread.",
+    )
+    @app_commands.describe(
+        message="The message to send in this thread whenever you finish a task."
+    )
+    async def congratulate_me(
+        self,
+        interaction: discord.Interaction,
+        message: app_commands.Range[str, 1, 2000],
+    ) -> None:
+        if not interaction.channel_id:
+            await interaction.response.send_message(
+                "This command can only be used inside a server channel or thread.",
+                ephemeral=True,
+            )
+            return
+        cleaned = message.strip()
+        if not cleaned:
+            await interaction.response.send_message(
+                "Please provide a non-empty congratulation message.",
+                ephemeral=True,
+            )
+            return
+        task_list = db.get_task_list_by_channel(interaction.channel_id)
+        if not task_list:
+            await interaction.response.send_message(
+                "No task list found in this thread. Run `/task init` first.",
+                ephemeral=True,
+            )
+            return
+        db.set_task_list_congrats_message(interaction.channel_id, cleaned)
+        await interaction.response.send_message(
+            f"🎉 Congratulation message enabled! Whenever a task is completed in this thread, I'll send:\n> {cleaned}",
+            ephemeral=True,
+        )
+
+    @app_commands.command(
+        name="edit",
+        description="Edit your congratulation message for completed tasks in this thread.",
+    )
+    @app_commands.describe(
+        message="The updated congratulation message."
+    )
+    async def congratulate_edit(
+        self,
+        interaction: discord.Interaction,
+        message: app_commands.Range[str, 1, 2000],
+    ) -> None:
+        if not interaction.channel_id:
+            await interaction.response.send_message(
+                "This command can only be used inside a server channel or thread.",
+                ephemeral=True,
+            )
+            return
+        cleaned = message.strip()
+        if not cleaned:
+            await interaction.response.send_message(
+                "Please provide a non-empty congratulation message.",
+                ephemeral=True,
+            )
+            return
+        task_list = db.get_task_list_by_channel(interaction.channel_id)
+        if not task_list:
+            await interaction.response.send_message(
+                "No task list found in this thread. Run `/task init` first.",
+                ephemeral=True,
+            )
+            return
+        existing = db.get_task_list_congrats_message(interaction.channel_id)
+        if not existing:
+            await interaction.response.send_message(
+                "Congratulation messages aren't enabled in this thread yet. Run `/congratulate me` to set one up.",
+                ephemeral=True,
+            )
+            return
+        db.set_task_list_congrats_message(interaction.channel_id, cleaned)
+        await interaction.response.send_message(
+            f"✏️ Updated your congratulation message! Now I'll send:\n> {cleaned}",
+            ephemeral=True,
+        )
+
+    @app_commands.command(
+        name="stop",
+        description="Stop sending congratulation messages when tasks are completed in this thread.",
+    )
+    async def congratulate_stop(self, interaction: discord.Interaction) -> None:
+        if not interaction.channel_id:
+            await interaction.response.send_message(
+                "This command can only be used inside a server channel or thread.",
+                ephemeral=True,
+            )
+            return
+        task_list = db.get_task_list_by_channel(interaction.channel_id)
+        if not task_list:
+            await interaction.response.send_message(
+                "No task list found in this thread.",
+                ephemeral=True,
+            )
+            return
+        existing = db.get_task_list_congrats_message(interaction.channel_id)
+        if not existing:
+            await interaction.response.send_message(
+                "Congratulation messages are already turned off for this thread.",
+                ephemeral=True,
+            )
+            return
+        db.set_task_list_congrats_message(interaction.channel_id, None)
+        await interaction.response.send_message(
+            "🛑 Congratulation messages stopped and cleared for this thread.",
+            ephemeral=True,
+        )
 
 
 # ======================================================================

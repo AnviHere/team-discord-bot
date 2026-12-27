@@ -66,6 +66,7 @@ class Database:
                     bot_message_id INTEGER,
                     linked_user_message_id INTEGER,
                     last_rendered_hash TEXT,
+                    congrats_message TEXT,
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
 
@@ -118,6 +119,14 @@ class Database:
             if "mention_role_ids" not in meeting_cols:
                 conn.execute(
                     "ALTER TABLE meetings ADD COLUMN mention_role_ids TEXT DEFAULT ''"
+                )
+            task_list_cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(task_lists)").fetchall()
+            }
+            if "congrats_message" not in task_list_cols:
+                conn.execute(
+                    "ALTER TABLE task_lists ADD COLUMN congrats_message TEXT"
                 )
 
     # ------------------------------------------------------------------
@@ -490,3 +499,26 @@ class Database:
                 f"UPDATE tasks SET {col} = 1 WHERE id = ?",
                 (task_id,),
             )
+
+    def get_task_list_congrats_message(self, channel_id: int) -> Optional[str]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT congrats_message FROM task_lists WHERE channel_id = ?",
+                (channel_id,),
+            ).fetchone()
+            if not row or not row["congrats_message"]:
+                return None
+            return str(row["congrats_message"])
+
+    def set_task_list_congrats_message(
+        self, channel_id: int, message: Optional[str]
+    ) -> bool:
+        value = message.strip() if message is not None else None
+        if value == "":
+            value = None
+        with self.connect() as conn:
+            cur = conn.execute(
+                "UPDATE task_lists SET congrats_message = ? WHERE channel_id = ?",
+                (value, channel_id),
+            )
+            return cur.rowcount > 0
