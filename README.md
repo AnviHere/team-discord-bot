@@ -54,15 +54,19 @@ Designed for teams where **each member has their own thread**:
     4. **Disabled mode** — skips Drive upload without crashing and falls back to the Discord attachment link.
 - **Admin Configuration (`/admin`):**
   - Gated to Discord **Administrator / Manage Server** members or configured DB task admins.
-  - `/admin add <user>` — Grant task admin & review permissions to a member.
-  - `/admin remove <user>` — Remove a member from configured task admins.
-  - `/admin list` — Show configured task admins, review channel, Drive folder override, and active Drive mode.
-  - `/admin channel <channel>` — Set the channel where submission review notifications are posted (if unset, falls back to DMing configured admins).
+  - `/admin add <user> <role:Art|Dev>` — Grant **Art** or **Dev** admin permissions to a member (a user may hold both roles).
+  - `/admin remove <user> [role:Art|Dev]` — Remove a specific role from a member (omit `role` to remove both).
+  - `/admin list` — Show configured Art/Dev admins, Art/Dev review channels, Drive folder override, and active Drive mode.
+  - `/admin channel <channel> <role:Art|Dev>` — Set the channel where **Art** or **Dev** review cards are posted (if unset, falls back to DMing admins with that role).
   - `/admin drive_folder <folder_id_or_url>` — Override the Google Drive root folder per server (pass `none` to reset to env default).
-- **Persistent Admin Review Cards:**
-  - Each submission posts an embed with persistent **✅ Approve** and **🔄 Request Revision** buttons (`discord.ui.DynamicItem`, survives bot restarts).
-  - **Approve**: marks the submission `approved`, transitions the task to `done` (`🟩`), refreshes the task list, sends any configured `/congratulate` message, disables the review buttons, and notifies the submitter.
-  - **Request Revision**: opens a feedback modal, marks the submission `revision_requested`, updates the embed with the feedback note, and notifies the submitter in the thread (+ DM) with a gold embed showing the feedback, links, and the submitted artwork.
+- **Persistent Two-Stage Review Cards (Art → Dev):**
+  - All four review buttons are `discord.ui.DynamicItem`s and survive bot restarts.
+  - **Stage 1 (Art Review):** Each submission posts an embed to the Art review channel with **✅ Approve Art** and **🔄 Request Revision** buttons (`role='art'`).
+    - **Approve Art**: marks the submission `pending_dev`, disables the Art card (**"Art Approved — Sent to Dev"**), notifies the submitter in-thread only (no DM), and posts a Dev Review card to the Dev channel (or DMs Dev admins).
+    - **Request Revision**: opens a feedback modal, marks the submission `revision_requested`, and notifies the submitter in the thread **+ DM** with a gold embed showing feedback, stage (`Art Review`), links, and the submitted artwork.
+  - **Stage 2 (Dev Review):** Posts **✅ Mark Implemented** and **🔄 Request Revision** buttons (`role='dev'`).
+    - **Mark Implemented**: marks the submission `implemented`, transitions the task to `done` (`🟩`), refreshes the task list, sends any configured `/congratulate` message, disables the Dev card (**"Implemented"**), refreshes the Art card, and notifies the submitter in-thread only (no DM).
+    - **Request Revision**: opens a feedback modal, marks the submission `revision_requested`, refreshes both cards, and notifies the submitter in the thread **+ DM** with a gold embed showing feedback, stage (`Dev Review`), links, and the submitted artwork.
 
 ### 4. Optional Local Game Placement Agent API
 When `AGENT_API_PORT` and `AGENT_API_TOKEN` are set, the bot mounts an authenticated HTTP API (`agent_api.py`) on `AGENT_API_HOST:AGENT_API_PORT` (default `127.0.0.1`). A local PC agent (see [`game_agent/README.md`](game_agent/README.md)) can poll queued submissions, download staged images, place them into a local game project, upload a proof screenshot to the submission's Drive folder, and automatically refresh the Discord admin notification embed with placement status and proof link.

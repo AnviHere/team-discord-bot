@@ -60,6 +60,14 @@ ADMIN_ONLY_ERROR = (
     "🔒 Only server admins or configured task admins can do that. "
     "Ask an admin to run `/admin add`."
 )
+ART_ADMIN_ONLY_ERROR = (
+    "🔒 Only server admins or configured **Art** admins can review art submissions. "
+    "Ask an admin to run `/admin add user role:Art`."
+)
+DEV_ADMIN_ONLY_ERROR = (
+    "🔒 Only server admins or configured **Dev** admins can review dev implementation. "
+    "Ask an admin to run `/admin add user role:Dev`."
+)
 
 _channel_locks: dict[int, asyncio.Lock] = {}
 _pending_submission_waiters: dict[tuple[int, int], asyncio.Task[Any]] = {}
@@ -135,23 +143,29 @@ def _parse_drive_folder_id(raw: str) -> Optional[str]:
     return cleaned
 
 
-def is_task_admin(interaction: discord.Interaction) -> bool:
-    """Return True if the user has Discord administrator/manage_guild perms or is a DB guild admin."""
+def is_task_admin(
+    interaction: discord.Interaction, role: Optional[str] = None
+) -> bool:
+    """Return True if the user has Discord administrator/manage_guild perms or is a DB guild admin (optionally for a role)."""
     if not interaction.guild_id or not interaction.user:
         return False
     perms = getattr(interaction.user, "guild_permissions", None)
     if perms is not None and (perms.administrator or perms.manage_guild):
         return True
-    return db.is_guild_admin(interaction.guild_id, interaction.user.id)
+    return db.is_guild_admin(interaction.guild_id, interaction.user.id, role=role)
 
 
-def is_submission_admin(interaction: discord.Interaction, guild_id: int) -> bool:
-    """Check admin authorization for a submission's guild (works in guild channels and DM fallbacks)."""
+def is_submission_admin(
+    interaction: discord.Interaction,
+    guild_id: int,
+    role: Optional[str] = None,
+) -> bool:
+    """Check admin authorization for a submission's guild and optional stage role (works in guild channels and DM fallbacks)."""
     if not interaction.user:
         return False
-    if interaction.guild_id == guild_id and is_task_admin(interaction):
+    if interaction.guild_id == guild_id and is_task_admin(interaction, role=role):
         return True
-    if db.is_guild_admin(guild_id, interaction.user.id):
+    if db.is_guild_admin(guild_id, interaction.user.id, role=role):
         return True
     guild = bot.get_guild(guild_id)
     if guild is not None:
@@ -189,15 +203,21 @@ def build_submission_embed(
 ) -> discord.Embed:
     """Build the Discord admin review embed for a task submission."""
     review_status = str(submission.get("review_status") or "pending_review")
-    if review_status == "approved":
+    if review_status == "implemented":
+        color = discord.Color.green()
+        status_title = f"✅ Submission #{submission['id']} — Implemented"
+    elif review_status == "approved":
         color = discord.Color.green()
         status_title = f"✅ Submission #{submission['id']} — Approved"
+    elif review_status == "pending_dev":
+        color = discord.Color.teal()
+        status_title = f"🎨 Submission #{submission['id']} — Art Approved (Pending Dev)"
     elif review_status == "revision_requested":
         color = discord.Color.gold()
         status_title = f"🔄 Submission #{submission['id']} — Revision Requested"
     else:
         color = discord.Color.blurple()
-        status_title = f"📤 Submission #{submission['id']} — Pending Review"
+        status_title = f"📤 Submission #{submission['id']} — Pending Art Review"
 
     embed = discord.Embed(title=status_title[:256], color=color)
 
@@ -284,8 +304,20 @@ def build_submission_embed(
             review_lines.append(f"Note: {str(submission['review_note'])[:800]}")
         if review_lines:
             embed.add_field(
-                name="Review",
+                name="Art Review",
                 value="\n".join(review_lines)[:1024],
+                inline=False,
+            )
+
+        dev_lines: list[str] = []
+        if submission.get("dev_admin_id"):
+            dev_lines.append(f"Reviewed by: <@{submission['dev_admin_id']}>")
+        if submission.get("dev_note"):
+            dev_lines.append(f"Note: {str(submission['dev_note'])[:800]}")
+        if dev_lines:
+            embed.add_field(
+                name="Dev Review",
+                value="\n".join(dev_lines)[:1024],
                 inline=False,
             )
 
@@ -456,9 +488,7 @@ async def process_task_submission(
     )
 
     notified_target: Optional[str] = None
-    notif_channel_id = (
-        guild_cfg.get("notification_channel_id") if guild_cfg else None
-    )
+    notif_channel_id = client.db.get_guild_notification_channel(guild_id, role="art")
     if notif_channel_id:
         notif_channel = await fetch_messageable(client, int(notif_channel_id))
         if notif_channel is not None:
@@ -470,14 +500,14 @@ async def process_task_submission(
                 notified_target = f"<#{notif_channel_id}>"
             except discord.DiscordException as exc:
                 logger.warning(
-                    "Failed to post submission #%s notification to channel %s: %s",
+                    "Failed to post submission #%s notification to art channel %s: %s",
                     submission_id,
                     notif_channel_id,
                     exc,
                 )
 
     if notified_target is None:
-        admins = client.db.list_guild_admins(guild_id)
+        admins = client.db.list_guild_admins(guild_id, role="art")
         dm_count = 0
         saved_dm_ref = False
         for admin_row in admins:
@@ -495,16 +525,16 @@ async def process_task_submission(
                     saved_dm_ref = True
             except discord.DiscordException as exc:
                 logger.warning(
-                    "Failed to DM admin %s for submission #%s: %s",
+                    "Failed to DM art admin %s for submission #%s: %s",
                     admin_uid,
                     submission_id,
                     exc,
                 )
         if dm_count > 0:
-            notified_target = f"{dm_count} admin(s) via DM"
+            notified_target = f"{dm_count} art admin(s) via DM"
         else:
             logger.warning(
-                "No admin notification channel or reachable guild admins configured for guild %s (submission #%s).",
+                "No art notification channel or reachable art admins configured for guild %s (submission #%s).",
                 guild_id,
                 submission_id,
             )
@@ -516,6 +546,73 @@ async def process_task_submission(
         "drive_error": drive_error,
         "notified_target": notified_target,
     }
+
+
+async def _post_dev_review_card(
+    client: TeamBot, submission: dict[str, Any]
+) -> Optional[str]:
+    """Post Stage 2 (Dev) review card to the guild's dev channel or fallback to DMing dev admins."""
+    submission_id = int(submission["id"])
+    guild_id = int(submission["guild_id"])
+    embed = build_submission_embed(submission, drive_status=client.drive.status())
+    view = SubmissionDevReviewView(
+        submission_id,
+        review_status=str(submission.get("review_status") or "pending_dev"),
+    )
+
+    notified_target: Optional[str] = None
+    dev_channel_id = client.db.get_guild_notification_channel(guild_id, role="dev")
+    if dev_channel_id:
+        dev_channel = await fetch_messageable(client, int(dev_channel_id))
+        if dev_channel is not None:
+            try:
+                sent_msg = await dev_channel.send(embed=embed, view=view)
+                client.db.update_submission_dev_notification(
+                    submission_id, int(dev_channel_id), sent_msg.id
+                )
+                notified_target = f"<#{dev_channel_id}>"
+            except discord.DiscordException as exc:
+                logger.warning(
+                    "Failed to post submission #%s dev review card to channel %s: %s",
+                    submission_id,
+                    dev_channel_id,
+                    exc,
+                )
+
+    if notified_target is None:
+        dev_admins = client.db.list_guild_admins(guild_id, role="dev")
+        dm_count = 0
+        saved_dm_ref = False
+        for admin_row in dev_admins:
+            admin_uid = int(admin_row["user_id"])
+            try:
+                admin_user = client.get_user(admin_uid) or await client.fetch_user(
+                    admin_uid
+                )
+                dm_msg = await admin_user.send(embed=embed, view=view)
+                dm_count += 1
+                if not saved_dm_ref:
+                    client.db.update_submission_dev_notification(
+                        submission_id, dm_msg.channel.id, dm_msg.id
+                    )
+                    saved_dm_ref = True
+            except discord.DiscordException as exc:
+                logger.warning(
+                    "Failed to DM dev admin %s for submission #%s: %s",
+                    admin_uid,
+                    submission_id,
+                    exc,
+                )
+        if dm_count > 0:
+            notified_target = f"{dm_count} dev admin(s) via DM"
+        else:
+            logger.warning(
+                "No dev notification channel or reachable dev admins configured for guild %s (submission #%s).",
+                guild_id,
+                submission_id,
+            )
+
+    return notified_target
 
 
 def _text_hash(text: str) -> str:
@@ -613,7 +710,12 @@ class TeamBot(commands.Bot):
     async def setup_hook(self) -> None:
         self.add_view(TaskListActionsView(page=2, total_pages=3))
         self.add_view(MeetingPanelView())
-        self.add_dynamic_items(SubmissionApproveButton, SubmissionReviseButton)
+        self.add_dynamic_items(
+            SubmissionApproveButton,
+            SubmissionReviseButton,
+            SubmissionImplementButton,
+            SubmissionDevReviseButton,
+        )
         self.tree.add_command(MeetingGroup())
         self.tree.add_command(TaskGroup())
         self.tree.add_command(CongratulateGroup())
@@ -684,36 +786,54 @@ class TeamBot(commands.Bot):
         task_list_refresh_loop.start()
         logger.info("Slash commands synced and background loops started.")
 
-    async def refresh_submission_notification(self, submission_id: int) -> bool:
-        """Rebuild and edit the stored Discord notification message for a submission."""
+    async def refresh_submission_notification(
+        self, submission_id: int, *, skip_message_id: Optional[int] = None
+    ) -> bool:
+        """Rebuild and edit the stored Art and/or Dev Discord notification messages for a submission."""
         sub = self.db.get_submission(submission_id)
         if not sub:
             return False
-        channel_id = sub.get("discord_notification_channel_id")
-        msg_id = sub.get("discord_notification_msg_id")
-        if not channel_id or not msg_id:
-            return False
-        channel = await fetch_messageable(self, int(channel_id))
-        if channel is None:
-            return False
-        try:
-            msg = await channel.fetch_message(int(msg_id))
-            embed = build_submission_embed(sub, drive_status=self.drive.status())
-            view = SubmissionReviewView(
-                submission_id,
-                review_status=str(sub.get("review_status") or "pending_review"),
-            )
-            await msg.edit(embed=embed, view=view)
-            return True
-        except discord.DiscordException as exc:
-            logger.warning(
-                "Failed to refresh notification message %s in channel %s for submission #%s: %s",
-                msg_id,
-                channel_id,
-                submission_id,
-                exc,
-            )
-            return False
+        review_status = str(sub.get("review_status") or "pending_review")
+        embed = build_submission_embed(sub, drive_status=self.drive.status())
+        updated_any = False
+
+        targets = [
+            (
+                "art",
+                sub.get("discord_notification_channel_id"),
+                sub.get("discord_notification_msg_id"),
+                SubmissionReviewView(submission_id, review_status=review_status),
+            ),
+            (
+                "dev",
+                sub.get("dev_notification_channel_id"),
+                sub.get("dev_notification_msg_id"),
+                SubmissionDevReviewView(submission_id, review_status=review_status),
+            ),
+        ]
+        for label, channel_id, msg_id, view in targets:
+            if not channel_id or not msg_id:
+                continue
+            if skip_message_id is not None and int(msg_id) == skip_message_id:
+                updated_any = True
+                continue
+            channel = await fetch_messageable(self, int(channel_id))
+            if channel is None:
+                continue
+            try:
+                msg = await channel.fetch_message(int(msg_id))
+                await msg.edit(embed=embed, view=view)
+                updated_any = True
+            except discord.DiscordException as exc:
+                logger.warning(
+                    "Failed to refresh %s notification message %s in channel %s for submission #%s: %s",
+                    label,
+                    msg_id,
+                    channel_id,
+                    submission_id,
+                    exc,
+                )
+        return updated_any
 
     async def close(self) -> None:
         for waiter_task in list(_pending_submission_waiters.values()):
@@ -2053,6 +2173,7 @@ def build_revision_notification_embed(
     *,
     reviewer_mention: str,
     note: str,
+    stage: str = "art",
     include_channel_context: bool = False,
 ) -> tuple[discord.Embed, Optional[Path], Optional[str]]:
     """Build a gold/amber revision-requested embed showing the artwork that needs revision."""
@@ -2063,16 +2184,25 @@ def build_revision_notification_embed(
         f"`[#{task_id}]` **{task_title}**" if task_id is not None else f"**{task_title}**"
     )
     where = f" in <#{submission['channel_id']}>" if include_channel_context else ""
+    stage_label = "Dev Review" if stage == "dev" else "Art Review"
 
     embed = discord.Embed(
-        title=f"🔄 Revision Requested — Submission #{sub_id}"[:256],
-        description=f"Your submission for {task_label}{where} needs revision (reviewed by {reviewer_mention})."[:4096],
+        title=f"🔄 Revision Requested ({stage_label}) — Submission #{sub_id}"[:256],
+        description=(
+            f"Your submission for {task_label}{where} needs revision "
+            f"(requested during **{stage_label}** by {reviewer_mention})."
+        )[:4096],
         color=discord.Color.gold(),
     )
     embed.add_field(
         name="Revision Feedback",
         value=note[:1024],
         inline=False,
+    )
+    embed.add_field(
+        name="Stage",
+        value=stage_label,
+        inline=True,
     )
     embed.add_field(
         name="Submitted File",
@@ -2132,7 +2262,7 @@ async def _notify_submitter(
     submission: dict[str, Any],
     *,
     thread_message: str,
-    dm_message: str,
+    dm_message: Optional[str] = None,
     embed: Optional[discord.Embed] = None,
     file_path: Optional[Path] = None,
     file_name: Optional[str] = None,
@@ -2154,7 +2284,7 @@ async def _notify_submitter(
                 exc,
             )
     submitter_id = submission.get("submitter_id")
-    if submitter_id:
+    if submitter_id and dm_message:
         try:
             user = client.get_user(int(submitter_id)) or await client.fetch_user(
                 int(submitter_id)
@@ -2453,10 +2583,16 @@ class RevisionModal(discord.ui.Modal, title="Request Revision"):
         self,
         submission_id: int,
         *,
+        stage: str = "art",
         source_message: Optional[discord.Message] = None,
     ) -> None:
-        super().__init__()
+        if stage not in ("art", "dev"):
+            raise ValueError(f"Invalid revision stage: {stage!r}")
+        super().__init__(
+            title="Request Revision (Dev)" if stage == "dev" else "Request Revision (Art)"
+        )
         self.submission_id = submission_id
+        self.stage = stage
         self.source_message = source_message
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
@@ -2466,14 +2602,30 @@ class RevisionModal(discord.ui.Modal, title="Request Revision"):
                 f"Submission `#{self.submission_id}` was not found.", ephemeral=True
             )
             return
-        if not is_submission_admin(interaction, int(sub["guild_id"])):
-            await interaction.response.send_message(ADMIN_ONLY_ERROR, ephemeral=True)
+        role_err = DEV_ADMIN_ONLY_ERROR if self.stage == "dev" else ART_ADMIN_ONLY_ERROR
+        if not is_submission_admin(interaction, int(sub["guild_id"]), role=self.stage):
+            await interaction.response.send_message(role_err, ephemeral=True)
             return
-        if sub.get("review_status") == "approved":
+
+        current_status = sub.get("review_status")
+        if self.stage == "art" and current_status in (
+            "pending_dev",
+            "approved",
+            "implemented",
+        ):
             await interaction.response.send_message(
-                "This submission has already been approved.",
+                "This submission has already been approved at Art Review.",
                 ephemeral=True,
             )
+            await bot.refresh_submission_notification(self.submission_id)
+            return
+        if self.stage == "dev" and current_status != "pending_dev":
+            msg = (
+                "This submission has already been marked implemented."
+                if current_status == "implemented"
+                else f"Submission `#{self.submission_id}` is not awaiting Dev Review (status: `{current_status}`)."
+            )
+            await interaction.response.send_message(msg, ephemeral=True)
             await bot.refresh_submission_notification(self.submission_id)
             return
 
@@ -2487,17 +2639,36 @@ class RevisionModal(discord.ui.Modal, title="Request Revision"):
 
         await interaction.response.defer(ephemeral=True)
         try:
-            reviewed = db.review_submission(
-                self.submission_id,
-                status="revision_requested",
-                admin_id=interaction.user.id,
-                review_note=note,
-            )
+            if self.stage == "dev":
+                reviewed = db.dev_review_submission(
+                    self.submission_id,
+                    status="revision_requested",
+                    dev_admin_id=interaction.user.id,
+                    dev_note=note,
+                )
+            else:
+                reviewed = db.review_submission(
+                    self.submission_id,
+                    status="revision_requested",
+                    admin_id=interaction.user.id,
+                    review_note=note,
+                )
             if not reviewed:
                 latest = db.get_submission(self.submission_id)
-                if latest and latest.get("review_status") == "approved":
+                latest_status = latest.get("review_status") if latest else None
+                if self.stage == "art" and latest_status in (
+                    "pending_dev",
+                    "approved",
+                    "implemented",
+                ):
                     await interaction.followup.send(
-                        "This submission has already been approved.",
+                        "This submission has already been approved at Art Review.",
+                        ephemeral=True,
+                    )
+                    await bot.refresh_submission_notification(self.submission_id)
+                elif self.stage == "dev" and latest_status != "pending_dev":
+                    await interaction.followup.send(
+                        "This submission is no longer awaiting Dev Review.",
                         ephemeral=True,
                     )
                     await bot.refresh_submission_notification(self.submission_id)
@@ -2511,33 +2682,45 @@ class RevisionModal(discord.ui.Modal, title="Request Revision"):
             embed = build_submission_embed(
                 reviewed, drive_status=bot.drive.status()
             )
-            view = SubmissionReviewView(
-                self.submission_id, review_status="revision_requested"
+            view: discord.ui.View = (
+                SubmissionDevReviewView(
+                    self.submission_id, review_status="revision_requested"
+                )
+                if self.stage == "dev"
+                else SubmissionReviewView(
+                    self.submission_id, review_status="revision_requested"
+                )
             )
 
-            edited_stored = False
+            skip_msg_id: Optional[int] = None
             if self.source_message is not None:
                 try:
                     await self.source_message.edit(embed=embed, view=view)
-                    if self.source_message.id == reviewed.get("discord_notification_msg_id"):
-                        edited_stored = True
+                    skip_msg_id = self.source_message.id
                 except discord.DiscordException as exc:
                     logger.warning(
-                        "Failed to edit source review message for submission #%s: %s",
+                        "Failed to edit source %s review message for submission #%s: %s",
+                        self.stage,
                         self.submission_id,
                         exc,
                     )
-            if not edited_stored:
-                await bot.refresh_submission_notification(self.submission_id)
+            await bot.refresh_submission_notification(
+                self.submission_id, skip_message_id=skip_msg_id
+            )
 
+            stage_label = "Dev Review" if self.stage == "dev" else "Art Review"
             rev_embed, rev_file_path, rev_file_name = build_revision_notification_embed(
                 reviewed,
                 reviewer_mention=interaction.user.mention,
                 note=note,
+                stage=self.stage,
             )
-            thread_msg = f"🔄 <@{reviewed['submitter_id']}>, **revision requested** on submission **`#{self.submission_id}`**:"
+            thread_msg = (
+                f"🔄 <@{reviewed['submitter_id']}>, **revision requested** ({stage_label}) "
+                f"on submission **`#{self.submission_id}`**:"
+            )
             dm_msg = (
-                f"🔄 Revision requested on your submission **`#{self.submission_id}`** "
+                f"🔄 Revision requested ({stage_label}) on your submission **`#{self.submission_id}`** "
                 f"in <#{reviewed['channel_id']}>:"
             )
             await _notify_submitter(
@@ -2550,12 +2733,15 @@ class RevisionModal(discord.ui.Modal, title="Request Revision"):
                 file_name=rev_file_name,
             )
             await interaction.followup.send(
-                f"🔄 Requested revision on submission **`#{self.submission_id}`** and notified <@{reviewed['submitter_id']}>.",
+                f"🔄 Requested revision ({stage_label}) on submission **`#{self.submission_id}`** "
+                f"and notified <@{reviewed['submitter_id']}>.",
                 ephemeral=True,
             )
         except Exception:
             logger.exception(
-                "Error requesting revision for submission #%s", self.submission_id
+                "Error requesting %s revision for submission #%s",
+                self.stage,
+                self.submission_id,
             )
             await _send_interaction_error(
                 interaction,
@@ -2567,10 +2753,16 @@ class SubmissionApproveButton(
     discord.ui.DynamicItem[discord.ui.Button],
     template=r"sub:approve:(?P<id>[0-9]+)",
 ):
-    def __init__(self, submission_id: int, *, disabled: bool = False) -> None:
+    def __init__(
+        self,
+        submission_id: int,
+        *,
+        disabled: bool = False,
+        label: str = "Approve Art",
+    ) -> None:
         super().__init__(
             discord.ui.Button(
-                label="Approve",
+                label=label,
                 emoji="✅",
                 style=discord.ButtonStyle.success,
                 custom_id=f"sub:approve:{submission_id}",
@@ -2595,12 +2787,12 @@ class SubmissionApproveButton(
                 f"Submission `#{self.submission_id}` was not found.", ephemeral=True
             )
             return
-        if not is_submission_admin(interaction, int(sub["guild_id"])):
-            await interaction.response.send_message(ADMIN_ONLY_ERROR, ephemeral=True)
+        if not is_submission_admin(interaction, int(sub["guild_id"]), role="art"):
+            await interaction.response.send_message(ART_ADMIN_ONLY_ERROR, ephemeral=True)
             return
-        if sub.get("review_status") == "approved":
+        if sub.get("review_status") in ("pending_dev", "approved", "implemented"):
             await interaction.response.send_message(
-                "This submission has already been approved.",
+                "This submission has already been approved at Art Review.",
                 ephemeral=True,
             )
             await bot.refresh_submission_notification(self.submission_id)
@@ -2610,14 +2802,199 @@ class SubmissionApproveButton(
         try:
             reviewed = db.review_submission(
                 self.submission_id,
-                status="approved",
+                status="pending_dev",
                 admin_id=interaction.user.id,
             )
             if not reviewed:
                 latest = db.get_submission(self.submission_id)
-                if latest and latest.get("review_status") == "approved":
+                if latest and latest.get("review_status") in (
+                    "pending_dev",
+                    "approved",
+                    "implemented",
+                ):
                     await interaction.followup.send(
-                        "This submission has already been approved.",
+                        "This submission has already been approved at Art Review.",
+                        ephemeral=True,
+                    )
+                    await bot.refresh_submission_notification(self.submission_id)
+                else:
+                    await interaction.followup.send(
+                        f"Submission `#{self.submission_id}` could not be updated.",
+                        ephemeral=True,
+                    )
+                return
+
+            embed = build_submission_embed(
+                reviewed, drive_status=bot.drive.status()
+            )
+            view = SubmissionReviewView(
+                self.submission_id, review_status="pending_dev"
+            )
+
+            skip_msg_id: Optional[int] = None
+            if interaction.message is not None:
+                try:
+                    await interaction.message.edit(embed=embed, view=view)
+                    skip_msg_id = interaction.message.id
+                except discord.DiscordException as exc:
+                    logger.warning(
+                        "Failed to edit art approval message for submission #%s: %s",
+                        self.submission_id,
+                        exc,
+                    )
+            if skip_msg_id != reviewed.get("discord_notification_msg_id"):
+                await bot.refresh_submission_notification(
+                    self.submission_id, skip_message_id=skip_msg_id
+                )
+
+            dev_target = await _post_dev_review_card(bot, reviewed)
+
+            task_label = (
+                f"`[#{reviewed['task_id']}]` **{reviewed['task_title']}**"
+                if reviewed.get("task_id") is not None
+                else f"**{reviewed['task_title']}**"
+            )
+            thread_msg = (
+                f"🎨 <@{reviewed['submitter_id']}>, your submission **`#{self.submission_id}`** "
+                f"for {task_label} was **art-approved** by {interaction.user.mention} "
+                f"and sent to **Dev Review**!"
+            )
+            await _notify_submitter(
+                bot, reviewed, thread_message=thread_msg, dm_message=None
+            )
+            dev_info = (
+                f" Sent to Dev Review ({dev_target})."
+                if dev_target
+                else " ⚠️ No dev notification channel or reachable dev admins configured yet."
+            )
+            await interaction.followup.send(
+                f"✅ Art approved for submission **`#{self.submission_id}`**.{dev_info}",
+                ephemeral=True,
+            )
+        except Exception:
+            logger.exception(
+                "Error approving art for submission #%s", self.submission_id
+            )
+            await _send_interaction_error(
+                interaction,
+                "⚠️ Failed to approve submission. Please try again.",
+            )
+
+
+class SubmissionReviseButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"sub:revise:(?P<id>[0-9]+)",
+):
+    def __init__(self, submission_id: int, *, disabled: bool = False) -> None:
+        super().__init__(
+            discord.ui.Button(
+                label="Request Revision",
+                emoji="🔄",
+                style=discord.ButtonStyle.danger,
+                custom_id=f"sub:revise:{submission_id}",
+                disabled=disabled,
+            )
+        )
+        self.submission_id: int = submission_id
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Item,
+        match: re.Match[str],
+    ) -> SubmissionReviseButton:
+        return cls(int(match.group("id")))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        sub = db.get_submission(self.submission_id)
+        if not sub:
+            await interaction.response.send_message(
+                f"Submission `#{self.submission_id}` was not found.", ephemeral=True
+            )
+            return
+        if not is_submission_admin(interaction, int(sub["guild_id"]), role="art"):
+            await interaction.response.send_message(ART_ADMIN_ONLY_ERROR, ephemeral=True)
+            return
+        if sub.get("review_status") in ("pending_dev", "approved", "implemented"):
+            await interaction.response.send_message(
+                "This submission has already been approved at Art Review.",
+                ephemeral=True,
+            )
+            await bot.refresh_submission_notification(self.submission_id)
+            return
+        await interaction.response.send_modal(
+            RevisionModal(
+                self.submission_id, stage="art", source_message=interaction.message
+            )
+        )
+
+
+class SubmissionImplementButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"sub:implement:(?P<id>[0-9]+)",
+):
+    def __init__(
+        self,
+        submission_id: int,
+        *,
+        disabled: bool = False,
+        label: str = "Mark Implemented",
+    ) -> None:
+        super().__init__(
+            discord.ui.Button(
+                label=label,
+                emoji="✅",
+                style=discord.ButtonStyle.success,
+                custom_id=f"sub:implement:{submission_id}",
+                disabled=disabled,
+            )
+        )
+        self.submission_id: int = submission_id
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Item,
+        match: re.Match[str],
+    ) -> SubmissionImplementButton:
+        return cls(int(match.group("id")))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        sub = db.get_submission(self.submission_id)
+        if not sub:
+            await interaction.response.send_message(
+                f"Submission `#{self.submission_id}` was not found.", ephemeral=True
+            )
+            return
+        if not is_submission_admin(interaction, int(sub["guild_id"]), role="dev"):
+            await interaction.response.send_message(DEV_ADMIN_ONLY_ERROR, ephemeral=True)
+            return
+        current_status = sub.get("review_status")
+        if current_status != "pending_dev":
+            msg = (
+                "This submission has already been marked implemented."
+                if current_status == "implemented"
+                else f"Submission `#{self.submission_id}` is not awaiting Dev Review (status: `{current_status}`)."
+            )
+            await interaction.response.send_message(msg, ephemeral=True)
+            await bot.refresh_submission_notification(self.submission_id)
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            reviewed = db.dev_review_submission(
+                self.submission_id,
+                status="implemented",
+                dev_admin_id=interaction.user.id,
+            )
+            if not reviewed:
+                latest = db.get_submission(self.submission_id)
+                latest_status = latest.get("review_status") if latest else None
+                if latest_status == "implemented":
+                    await interaction.followup.send(
+                        "This submission has already been marked implemented.",
                         ephemeral=True,
                     )
                     await bot.refresh_submission_notification(self.submission_id)
@@ -2643,24 +3020,24 @@ class SubmissionApproveButton(
             embed = build_submission_embed(
                 reviewed, drive_status=bot.drive.status()
             )
-            view = SubmissionReviewView(
-                self.submission_id, review_status="approved"
+            view = SubmissionDevReviewView(
+                self.submission_id, review_status="implemented"
             )
 
-            edited_stored = False
+            skip_msg_id: Optional[int] = None
             if interaction.message is not None:
                 try:
                     await interaction.message.edit(embed=embed, view=view)
-                    if interaction.message.id == reviewed.get("discord_notification_msg_id"):
-                        edited_stored = True
+                    skip_msg_id = interaction.message.id
                 except discord.DiscordException as exc:
                     logger.warning(
-                        "Failed to edit approval message for submission #%s: %s",
+                        "Failed to edit dev implemented message for submission #%s: %s",
                         self.submission_id,
                         exc,
                     )
-            if not edited_stored:
-                await bot.refresh_submission_notification(self.submission_id)
+            await bot.refresh_submission_notification(
+                self.submission_id, skip_message_id=skip_msg_id
+            )
 
             task_label = (
                 f"`[#{reviewed['task_id']}]` **{reviewed['task_title']}**"
@@ -2670,40 +3047,36 @@ class SubmissionApproveButton(
             done_suffix = " The task has been marked **Done** (🟩)." if transitioned else ""
             thread_msg = (
                 f"✅ <@{reviewed['submitter_id']}>, your submission **`#{self.submission_id}`** "
-                f"for {task_label} was **approved** by {interaction.user.mention}!{done_suffix}"
-            )
-            dm_msg = (
-                f"✅ Your submission **`#{self.submission_id}`** for {task_label} "
-                f"in <#{reviewed['channel_id']}> was **approved**!{done_suffix}"
+                f"for {task_label} was marked **implemented** by {interaction.user.mention}!{done_suffix}"
             )
             await _notify_submitter(
-                bot, reviewed, thread_message=thread_msg, dm_message=dm_msg
+                bot, reviewed, thread_message=thread_msg, dm_message=None
             )
             await interaction.followup.send(
-                f"✅ Approved submission **`#{self.submission_id}`**.{done_suffix}",
+                f"✅ Marked submission **`#{self.submission_id}`** as implemented.{done_suffix}",
                 ephemeral=True,
             )
         except Exception:
             logger.exception(
-                "Error approving submission #%s", self.submission_id
+                "Error marking submission #%s implemented", self.submission_id
             )
             await _send_interaction_error(
                 interaction,
-                "⚠️ Failed to approve submission. Please try again.",
+                "⚠️ Failed to mark submission implemented. Please try again.",
             )
 
 
-class SubmissionReviseButton(
+class SubmissionDevReviseButton(
     discord.ui.DynamicItem[discord.ui.Button],
-    template=r"sub:revise:(?P<id>[0-9]+)",
+    template=r"sub:dev_revise:(?P<id>[0-9]+)",
 ):
     def __init__(self, submission_id: int, *, disabled: bool = False) -> None:
         super().__init__(
             discord.ui.Button(
                 label="Request Revision",
                 emoji="🔄",
-                style=discord.ButtonStyle.secondary,
-                custom_id=f"sub:revise:{submission_id}",
+                style=discord.ButtonStyle.danger,
+                custom_id=f"sub:dev_revise:{submission_id}",
                 disabled=disabled,
             )
         )
@@ -2715,7 +3088,7 @@ class SubmissionReviseButton(
         interaction: discord.Interaction,
         item: discord.ui.Item,
         match: re.Match[str],
-    ) -> SubmissionReviseButton:
+    ) -> SubmissionDevReviseButton:
         return cls(int(match.group("id")))
 
     async def callback(self, interaction: discord.Interaction) -> None:
@@ -2725,18 +3098,23 @@ class SubmissionReviseButton(
                 f"Submission `#{self.submission_id}` was not found.", ephemeral=True
             )
             return
-        if not is_submission_admin(interaction, int(sub["guild_id"])):
-            await interaction.response.send_message(ADMIN_ONLY_ERROR, ephemeral=True)
+        if not is_submission_admin(interaction, int(sub["guild_id"]), role="dev"):
+            await interaction.response.send_message(DEV_ADMIN_ONLY_ERROR, ephemeral=True)
             return
-        if sub.get("review_status") == "approved":
-            await interaction.response.send_message(
-                "This submission has already been approved.",
-                ephemeral=True,
+        current_status = sub.get("review_status")
+        if current_status != "pending_dev":
+            msg = (
+                "This submission has already been marked implemented."
+                if current_status == "implemented"
+                else f"Submission `#{self.submission_id}` is not awaiting Dev Review (status: `{current_status}`)."
             )
+            await interaction.response.send_message(msg, ephemeral=True)
             await bot.refresh_submission_notification(self.submission_id)
             return
         await interaction.response.send_modal(
-            RevisionModal(self.submission_id, source_message=interaction.message)
+            RevisionModal(
+                self.submission_id, stage="dev", source_message=interaction.message
+            )
         )
 
 
@@ -2748,9 +3126,39 @@ class SubmissionReviewView(discord.ui.View):
         review_status: str = "pending_review",
     ) -> None:
         super().__init__(timeout=None)
-        disabled = review_status == "approved"
-        self.add_item(SubmissionApproveButton(submission_id, disabled=disabled))
+        disabled = review_status in ("pending_dev", "approved", "implemented")
+        if review_status in ("pending_dev", "implemented"):
+            approve_label = "Art Approved — Sent to Dev"
+        elif review_status == "approved":
+            approve_label = "Approved"
+        else:
+            approve_label = "Approve Art"
+        self.add_item(
+            SubmissionApproveButton(
+                submission_id, disabled=disabled, label=approve_label
+            )
+        )
         self.add_item(SubmissionReviseButton(submission_id, disabled=disabled))
+
+
+class SubmissionDevReviewView(discord.ui.View):
+    def __init__(
+        self,
+        submission_id: int,
+        *,
+        review_status: str = "pending_dev",
+    ) -> None:
+        super().__init__(timeout=None)
+        disabled = review_status != "pending_dev"
+        implement_label = (
+            "Implemented" if review_status == "implemented" else "Mark Implemented"
+        )
+        self.add_item(
+            SubmissionImplementButton(
+                submission_id, disabled=disabled, label=implement_label
+            )
+        )
+        self.add_item(SubmissionDevReviseButton(submission_id, disabled=disabled))
 
 
 class TaskListActionsView(discord.ui.View):
@@ -3523,20 +3931,33 @@ class TaskGroup(app_commands.Group):
 # ======================================================================
 # /admin commands (task admin management, review channel, Drive folder)
 # ======================================================================
+ADMIN_ROLE_CHOICES = [
+    app_commands.Choice(name="Art", value="art"),
+    app_commands.Choice(name="Dev", value="dev"),
+]
+
+
 class AdminGroup(app_commands.Group):
     def __init__(self) -> None:
         super().__init__(
             name="admin",
-            description="Configure task admins, submission review channel, and Google Drive folder.",
+            description="Configure Art/Dev admins, review channels, and Google Drive folder.",
         )
 
     @app_commands.command(
         name="add",
-        description="Add a user as a task admin who can edit tasks and review submissions.",
+        description="Add a user as an Art or Dev admin.",
     )
-    @app_commands.describe(user="Server member to grant task admin permissions")
+    @app_commands.describe(
+        user="Server member to grant admin permissions",
+        role="Admin role to grant (Art or Dev)",
+    )
+    @app_commands.choices(role=ADMIN_ROLE_CHOICES)
     async def admin_add(
-        self, interaction: discord.Interaction, user: discord.Member
+        self,
+        interaction: discord.Interaction,
+        user: discord.Member,
+        role: app_commands.Choice[str],
     ) -> None:
         if not await _require_task_admin(interaction):
             return
@@ -3547,69 +3968,98 @@ class AdminGroup(app_commands.Group):
             )
             return
         added = db.add_guild_admin(
-            interaction.guild_id, user.id, interaction.user.id
+            interaction.guild_id, user.id, interaction.user.id, role=role.value
         )
+        role_label = role.name
         if added:
             await interaction.response.send_message(
-                f"✅ Added {user.mention} as a task admin.", ephemeral=True
+                f"✅ Added {user.mention} as a **{role_label}** admin.", ephemeral=True
             )
         else:
             await interaction.response.send_message(
-                f"ℹ️ {user.mention} is already a configured task admin.",
+                f"ℹ️ {user.mention} is already a configured **{role_label}** admin.",
                 ephemeral=True,
             )
 
     @app_commands.command(
         name="remove",
-        description="Remove a user from the configured task admins list.",
+        description="Remove a user from Art/Dev admins (omit role to remove all roles).",
     )
-    @app_commands.describe(user="Server member to remove from task admins")
+    @app_commands.describe(
+        user="Server member to remove from admins",
+        role="Specific role to remove (leave empty to remove both Art and Dev)",
+    )
+    @app_commands.choices(role=ADMIN_ROLE_CHOICES)
     async def admin_remove(
-        self, interaction: discord.Interaction, user: discord.Member
+        self,
+        interaction: discord.Interaction,
+        user: discord.Member,
+        role: Optional[app_commands.Choice[str]] = None,
     ) -> None:
         if not await _require_task_admin(interaction):
             return
         assert interaction.guild_id is not None
-        removed = db.remove_guild_admin(interaction.guild_id, user.id)
+        role_val = role.value if role is not None else None
+        removed = db.remove_guild_admin(
+            interaction.guild_id, user.id, role=role_val
+        )
+        scope = f"**{role.name}** admin" if role is not None else "configured admin roles"
         if removed:
             await interaction.response.send_message(
-                f"🗑️ Removed {user.mention} from task admins. "
+                f"🗑️ Removed {user.mention} from {scope}. "
                 "(Note: Discord server administrators / Manage Server members still retain access.)",
                 ephemeral=True,
             )
         else:
             await interaction.response.send_message(
-                f"ℹ️ {user.mention} was not in the configured task admins list.",
+                f"ℹ️ {user.mention} did not hold {scope}.",
                 ephemeral=True,
             )
 
     @app_commands.command(
         name="list",
-        description="List configured task admins, notification channel, and Drive folder settings.",
+        description="List configured Art/Dev admins, review channels, and Drive folder settings.",
     )
     async def admin_list(self, interaction: discord.Interaction) -> None:
         if not await _require_task_admin(interaction):
             return
         assert interaction.guild_id is not None
-        admins = db.list_guild_admins(interaction.guild_id)
+        art_admins = db.list_guild_admins(interaction.guild_id, role="art")
+        dev_admins = db.list_guild_admins(interaction.guild_id, role="dev")
         cfg = db.get_guild_config(interaction.guild_id) or {}
         drive_status = bot.drive.status()
 
-        lines = ["🛡️ **Task Admin Configuration**"]
-        if admins:
-            admin_mentions = ", ".join(f"<@{a['user_id']}>" for a in admins)
-            lines.append(f"• **Configured Admins:** {admin_mentions}")
+        lines = ["🛡️ **Admin Configuration**"]
+        if art_admins:
+            art_mentions = ", ".join(f"<@{a['user_id']}>" for a in art_admins)
+            lines.append(f"• **Art Admins:** {art_mentions}")
         else:
             lines.append(
-                "• **Configured Admins:** _None yet (Discord Administrators & Manage Server members have access by default)_"
+                "• **Art Admins:** _None yet (Discord Administrators & Manage Server members have access by default)_"
             )
 
-        notif_cid = cfg.get("notification_channel_id")
-        if notif_cid:
-            lines.append(f"• **Review Notification Channel:** <#{notif_cid}>")
+        if dev_admins:
+            dev_mentions = ", ".join(f"<@{a['user_id']}>" for a in dev_admins)
+            lines.append(f"• **Dev Admins:** {dev_mentions}")
         else:
             lines.append(
-                "• **Review Notification Channel:** _Not set (falls back to DMing configured admins)_"
+                "• **Dev Admins:** _None yet (Discord Administrators & Manage Server members have access by default)_"
+            )
+
+        art_cid = db.get_guild_notification_channel(interaction.guild_id, role="art")
+        if art_cid:
+            lines.append(f"• **Art Review Channel:** <#{art_cid}>")
+        else:
+            lines.append(
+                "• **Art Review Channel:** _Not set (falls back to DMing Art admins)_"
+            )
+
+        dev_cid = db.get_guild_notification_channel(interaction.guild_id, role="dev")
+        if dev_cid:
+            lines.append(f"• **Dev Review Channel:** <#{dev_cid}>")
+        else:
+            lines.append(
+                "• **Dev Review Channel:** _Not set (falls back to DMing Dev admins)_"
             )
 
         guild_folder = cfg.get("drive_root_folder_id")
@@ -3628,18 +4078,27 @@ class AdminGroup(app_commands.Group):
 
     @app_commands.command(
         name="channel",
-        description="Set the channel where submission review notifications are posted.",
+        description="Set the channel where Art or Dev review notifications are posted.",
     )
-    @app_commands.describe(channel="Text channel for admin submission notifications")
+    @app_commands.describe(
+        channel="Text channel for review notifications",
+        role="Which review stage posts to this channel (Art or Dev)",
+    )
+    @app_commands.choices(role=ADMIN_ROLE_CHOICES)
     async def admin_channel(
-        self, interaction: discord.Interaction, channel: discord.TextChannel
+        self,
+        interaction: discord.Interaction,
+        channel: discord.TextChannel,
+        role: app_commands.Choice[str],
     ) -> None:
         if not await _require_task_admin(interaction):
             return
         assert interaction.guild_id is not None
-        db.set_guild_notification_channel(interaction.guild_id, channel.id)
+        db.set_guild_notification_channel(
+            interaction.guild_id, channel.id, role=role.value
+        )
         await interaction.response.send_message(
-            f"✅ Submission review notifications will be posted in {channel.mention}.",
+            f"✅ **{role.name}** review notifications will be posted in {channel.mention}.",
             ephemeral=True,
         )
 

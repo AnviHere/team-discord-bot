@@ -8,6 +8,15 @@ from typing import Iterator, Optional
 from logic import ParsedTaskLine
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "bot.db"
+VALID_ADMIN_ROLES = ("art", "dev")
+
+
+def _validate_admin_role(role: str) -> str:
+    if role not in VALID_ADMIN_ROLES:
+        raise ValueError(
+            f"Invalid admin role {role!r}; expected one of {VALID_ADMIN_ROLES}"
+        )
+    return role
 
 
 class Database:
@@ -133,14 +142,17 @@ class Database:
                 CREATE TABLE IF NOT EXISTS guild_admins (
                     guild_id INTEGER NOT NULL,
                     user_id INTEGER NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'art' CHECK (role IN ('art', 'dev')),
                     added_by INTEGER NOT NULL,
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    PRIMARY KEY (guild_id, user_id)
+                    PRIMARY KEY (guild_id, user_id, role)
                 );
 
                 CREATE TABLE IF NOT EXISTS guild_configs (
                     guild_id INTEGER PRIMARY KEY,
                     notification_channel_id INTEGER,
+                    art_notification_channel_id INTEGER,
+                    dev_notification_channel_id INTEGER,
                     drive_root_folder_id TEXT,
                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
@@ -168,9 +180,14 @@ class Database:
                     placement_attempts INTEGER NOT NULL DEFAULT 0,
                     placement_error TEXT,
                     game_placement_status TEXT NOT NULL DEFAULT 'queued' CHECK (game_placement_status IN ('queued', 'processing', 'placed', 'failed', 'skipped')),
-                    review_status TEXT NOT NULL DEFAULT 'pending_review' CHECK (review_status IN ('pending_review', 'approved', 'revision_requested')),
+                    review_status TEXT NOT NULL DEFAULT 'pending_review' CHECK (review_status IN ('pending_review', 'pending_dev', 'approved', 'implemented', 'revision_requested')),
                     admin_id INTEGER,
                     review_note TEXT,
+                    dev_admin_id INTEGER,
+                    dev_note TEXT,
+                    dev_reviewed_at TEXT,
+                    dev_notification_channel_id INTEGER,
+                    dev_notification_msg_id INTEGER,
                     discord_notification_msg_id INTEGER,
                     discord_notification_channel_id INTEGER,
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -189,6 +206,121 @@ class Database:
                     ON submissions(task_id);
                 """
             )
+            guild_admin_cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(guild_admins)").fetchall()
+            }
+            if "role" not in guild_admin_cols:
+                conn.executescript(
+                    """
+                    CREATE TABLE guild_admins_migrated (
+                        guild_id INTEGER NOT NULL,
+                        user_id INTEGER NOT NULL,
+                        role TEXT NOT NULL DEFAULT 'art' CHECK (role IN ('art', 'dev')),
+                        added_by INTEGER NOT NULL,
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        PRIMARY KEY (guild_id, user_id, role)
+                    );
+                    INSERT INTO guild_admins_migrated (
+                        guild_id, user_id, role, added_by, created_at
+                    )
+                    SELECT guild_id, user_id, 'art', added_by, created_at
+                    FROM guild_admins;
+                    DROP TABLE guild_admins;
+                    ALTER TABLE guild_admins_migrated RENAME TO guild_admins;
+                    """
+                )
+
+            guild_config_cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(guild_configs)").fetchall()
+            }
+            if "art_notification_channel_id" not in guild_config_cols:
+                conn.execute(
+                    "ALTER TABLE guild_configs ADD COLUMN art_notification_channel_id INTEGER"
+                )
+                conn.execute(
+                    "UPDATE guild_configs SET art_notification_channel_id = notification_channel_id"
+                )
+            if "dev_notification_channel_id" not in guild_config_cols:
+                conn.execute(
+                    "ALTER TABLE guild_configs ADD COLUMN dev_notification_channel_id INTEGER"
+                )
+
+            sub_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'submissions'"
+            ).fetchone()
+            if sub_row and "'pending_dev'" not in sub_row["sql"]:
+                conn.executescript(
+                    """
+                    CREATE TABLE submissions_migrated (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        guild_id INTEGER NOT NULL,
+                        channel_id INTEGER NOT NULL,
+                        task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+                        task_title TEXT NOT NULL,
+                        submitter_id INTEGER NOT NULL,
+                        filename TEXT NOT NULL,
+                        content_type TEXT,
+                        file_size INTEGER,
+                        notes TEXT,
+                        original_url TEXT,
+                        local_path TEXT,
+                        drive_file_id TEXT,
+                        drive_file_url TEXT,
+                        drive_folder_id TEXT,
+                        drive_folder_url TEXT,
+                        proof_drive_file_id TEXT,
+                        proof_drive_url TEXT,
+                        inferred_target_path TEXT,
+                        placement_attempts INTEGER NOT NULL DEFAULT 0,
+                        placement_error TEXT,
+                        game_placement_status TEXT NOT NULL DEFAULT 'queued' CHECK (game_placement_status IN ('queued', 'processing', 'placed', 'failed', 'skipped')),
+                        review_status TEXT NOT NULL DEFAULT 'pending_review' CHECK (review_status IN ('pending_review', 'pending_dev', 'approved', 'implemented', 'revision_requested')),
+                        admin_id INTEGER,
+                        review_note TEXT,
+                        dev_admin_id INTEGER,
+                        dev_note TEXT,
+                        dev_reviewed_at TEXT,
+                        dev_notification_channel_id INTEGER,
+                        dev_notification_msg_id INTEGER,
+                        discord_notification_msg_id INTEGER,
+                        discord_notification_channel_id INTEGER,
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        reviewed_at TEXT,
+                        placed_at TEXT
+                    );
+                    INSERT INTO submissions_migrated (
+                        id, guild_id, channel_id, task_id, task_title, submitter_id,
+                        filename, content_type, file_size, notes, original_url, local_path,
+                        drive_file_id, drive_file_url, drive_folder_id, drive_folder_url,
+                        proof_drive_file_id, proof_drive_url, inferred_target_path,
+                        placement_attempts, placement_error, game_placement_status,
+                        review_status, admin_id, review_note,
+                        discord_notification_msg_id, discord_notification_channel_id,
+                        created_at, updated_at, reviewed_at, placed_at
+                    )
+                    SELECT
+                        id, guild_id, channel_id, task_id, task_title, submitter_id,
+                        filename, content_type, file_size, notes, original_url, local_path,
+                        drive_file_id, drive_file_url, drive_folder_id, drive_folder_url,
+                        proof_drive_file_id, proof_drive_url, inferred_target_path,
+                        placement_attempts, placement_error, game_placement_status,
+                        review_status, admin_id, review_note,
+                        discord_notification_msg_id, discord_notification_channel_id,
+                        created_at, updated_at, reviewed_at, placed_at
+                    FROM submissions;
+                    DROP TABLE submissions;
+                    ALTER TABLE submissions_migrated RENAME TO submissions;
+                    CREATE INDEX IF NOT EXISTS idx_submissions_guild_review
+                        ON submissions(guild_id, review_status);
+                    CREATE INDEX IF NOT EXISTS idx_submissions_placement
+                        ON submissions(game_placement_status, created_at);
+                    CREATE INDEX IF NOT EXISTS idx_submissions_task
+                        ON submissions(task_id);
+                    """
+                )
 
     # ------------------------------------------------------------------
     # Meetings
@@ -587,43 +719,80 @@ class Database:
     # ------------------------------------------------------------------
     # Guild Admins
     # ------------------------------------------------------------------
-    def add_guild_admin(self, guild_id: int, user_id: int, added_by: int) -> bool:
+    def add_guild_admin(
+        self, guild_id: int, user_id: int, added_by: int, role: str = "art"
+    ) -> bool:
+        _validate_admin_role(role)
         with self.connect() as conn:
             cur = conn.execute(
                 """
-                INSERT OR IGNORE INTO guild_admins (guild_id, user_id, added_by)
-                VALUES (?, ?, ?)
+                INSERT OR IGNORE INTO guild_admins (guild_id, user_id, role, added_by)
+                VALUES (?, ?, ?, ?)
                 """,
-                (guild_id, user_id, added_by),
+                (guild_id, user_id, role, added_by),
             )
             return cur.rowcount > 0
 
-    def remove_guild_admin(self, guild_id: int, user_id: int) -> bool:
+    def remove_guild_admin(
+        self, guild_id: int, user_id: int, role: Optional[str] = None
+    ) -> bool:
+        if role is not None:
+            _validate_admin_role(role)
         with self.connect() as conn:
-            cur = conn.execute(
-                "DELETE FROM guild_admins WHERE guild_id = ? AND user_id = ?",
-                (guild_id, user_id),
-            )
+            if role is None:
+                cur = conn.execute(
+                    "DELETE FROM guild_admins WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, user_id),
+                )
+            else:
+                cur = conn.execute(
+                    "DELETE FROM guild_admins WHERE guild_id = ? AND user_id = ? AND role = ?",
+                    (guild_id, user_id, role),
+                )
             return cur.rowcount > 0
 
-    def is_guild_admin(self, guild_id: int, user_id: int) -> bool:
+    def is_guild_admin(
+        self, guild_id: int, user_id: int, role: Optional[str] = None
+    ) -> bool:
+        if role is not None:
+            _validate_admin_role(role)
         with self.connect() as conn:
-            row = conn.execute(
-                "SELECT 1 FROM guild_admins WHERE guild_id = ? AND user_id = ?",
-                (guild_id, user_id),
-            ).fetchone()
+            if role is None:
+                row = conn.execute(
+                    "SELECT 1 FROM guild_admins WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, user_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT 1 FROM guild_admins WHERE guild_id = ? AND user_id = ? AND role = ?",
+                    (guild_id, user_id, role),
+                ).fetchone()
             return row is not None
 
-    def list_guild_admins(self, guild_id: int) -> list[dict]:
+    def list_guild_admins(
+        self, guild_id: int, role: Optional[str] = None
+    ) -> list[dict]:
+        if role is not None:
+            _validate_admin_role(role)
         with self.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM guild_admins
-                WHERE guild_id = ?
-                ORDER BY created_at ASC, user_id ASC
-                """,
-                (guild_id,),
-            ).fetchall()
+            if role is None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM guild_admins
+                    WHERE guild_id = ?
+                    ORDER BY created_at ASC, user_id ASC, role ASC
+                    """,
+                    (guild_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM guild_admins
+                    WHERE guild_id = ? AND role = ?
+                    ORDER BY created_at ASC, user_id ASC
+                    """,
+                    (guild_id, role),
+                ).fetchall()
             return [dict(r) for r in rows]
 
     # ------------------------------------------------------------------
@@ -637,20 +806,54 @@ class Database:
             ).fetchone()
             return dict(row) if row else None
 
+    def get_guild_notification_channel(
+        self, guild_id: int, role: str = "art"
+    ) -> Optional[int]:
+        _validate_admin_role(role)
+        config = self.get_guild_config(guild_id)
+        if not config:
+            return None
+        if role == "art":
+            channel_id = config.get("art_notification_channel_id")
+            if channel_id is not None:
+                return int(channel_id)
+            legacy_id = config.get("notification_channel_id")
+            return int(legacy_id) if legacy_id is not None else None
+        channel_id = config.get("dev_notification_channel_id")
+        return int(channel_id) if channel_id is not None else None
+
     def set_guild_notification_channel(
-        self, guild_id: int, channel_id: Optional[int]
+        self, guild_id: int, channel_id: Optional[int], role: str = "art"
     ) -> None:
+        _validate_admin_role(role)
         with self.connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO guild_configs (guild_id, notification_channel_id, updated_at)
-                VALUES (?, ?, CURRENT_TIMESTAMP)
-                ON CONFLICT(guild_id) DO UPDATE SET
-                    notification_channel_id = excluded.notification_channel_id,
-                    updated_at = CURRENT_TIMESTAMP
-                """,
-                (guild_id, channel_id),
-            )
+            if role == "art":
+                conn.execute(
+                    """
+                    INSERT INTO guild_configs (
+                        guild_id, notification_channel_id, art_notification_channel_id, updated_at
+                    )
+                    VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(guild_id) DO UPDATE SET
+                        notification_channel_id = excluded.notification_channel_id,
+                        art_notification_channel_id = excluded.art_notification_channel_id,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (guild_id, channel_id, channel_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO guild_configs (
+                        guild_id, dev_notification_channel_id, updated_at
+                    )
+                    VALUES (?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(guild_id) DO UPDATE SET
+                        dev_notification_channel_id = excluded.dev_notification_channel_id,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (guild_id, channel_id),
+                )
 
     def set_guild_drive_root_folder(
         self, guild_id: int, folder_id: Optional[str]
@@ -824,6 +1027,22 @@ class Database:
             )
             return cur.rowcount > 0
 
+    def update_submission_dev_notification(
+        self, submission_id: int, channel_id: int, message_id: int
+    ) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE submissions
+                SET dev_notification_channel_id = ?,
+                    dev_notification_msg_id = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (channel_id, message_id, submission_id),
+            )
+            return cur.rowcount > 0
+
     def list_pending_placement_submissions(self, limit: int = 10) -> list[dict]:
         clamped_limit = max(0, int(limit))
         with self.connect() as conn:
@@ -951,9 +1170,9 @@ class Database:
         admin_id: int,
         review_note: Optional[str] = None,
     ) -> Optional[dict]:
-        if status not in ("approved", "revision_requested"):
+        if status not in ("pending_dev", "approved", "revision_requested"):
             raise ValueError(
-                f"Invalid review status {status!r}; expected 'approved' or 'revision_requested'"
+                f"Invalid review status {status!r}; expected 'pending_dev', 'approved', or 'revision_requested'"
             )
         cleaned_note = review_note.strip() if isinstance(review_note, str) else review_note
         if cleaned_note == "":
@@ -967,9 +1186,45 @@ class Database:
                     review_note = ?,
                     reviewed_at = CURRENT_TIMESTAMP,
                     updated_at = CURRENT_TIMESTAMP
-                WHERE id = ? AND review_status != 'approved'
+                WHERE id = ? AND review_status NOT IN ('pending_dev', 'approved', 'implemented')
                 """,
                 (status, admin_id, cleaned_note, submission_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT * FROM submissions WHERE id = ?",
+                (submission_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def dev_review_submission(
+        self,
+        submission_id: int,
+        *,
+        status: str,
+        dev_admin_id: int,
+        dev_note: Optional[str] = None,
+    ) -> Optional[dict]:
+        if status not in ("implemented", "revision_requested"):
+            raise ValueError(
+                f"Invalid dev review status {status!r}; expected 'implemented' or 'revision_requested'"
+            )
+        cleaned_note = dev_note.strip() if isinstance(dev_note, str) else dev_note
+        if cleaned_note == "":
+            cleaned_note = None
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE submissions
+                SET review_status = ?,
+                    dev_admin_id = ?,
+                    dev_note = ?,
+                    dev_reviewed_at = CURRENT_TIMESTAMP,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND review_status = 'pending_dev'
+                """,
+                (status, dev_admin_id, cleaned_note, submission_id),
             )
             if cur.rowcount == 0:
                 return None
