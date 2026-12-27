@@ -37,6 +37,10 @@ Designed for teams where **each member has their own thread**:
   - `/task bump` — Repost the task list so it appears as the **latest message** in the thread.
   - `/task sync` — Refresh square colors and any linked message.
   - **◀️ Prev / ▶️ Next** pagination buttons.
+- **Automatic Blocker Notification & Earlier Due Date Requests:**
+  - When a task's status is set to **Blocked (`🟪`)** via `/task edit` or the **✏️ Update** button (status save or edit modal), the bot optionally prompts you to select the blocking person/thread and open task:
+    - **Notify Blocker**: posts a blocker notice pinging the blocking owner in their thread (DM fallback) without requesting a date change.
+    - **Request Earlier Date & Notify**: opens a modal for an earlier due date (`MM/DD/YY` or `YYYY-MM-DD`, must be earlier than any existing deadline) and optional reason, then posts a persistent **✅ Approve New Date** / **❌ Decline** request card to the blocking thread (DM fallback). Only the blocking task owner or a server/task admin can decide; approving updates the blocking task's deadline, resets its deadline reminder flags, syncs their task list, removes the decision buttons, and notifies the requester.
 - **30-Minute Refresh & Automatic Deadline Pings:**
   - Every **30 minutes**, the bot automatically refreshes square colors and linked messages.
   - **3 days before deadline** and **on the deadline day** (at 8:00 AM PHT), pings the thread owner.
@@ -59,13 +63,15 @@ Designed for teams where **each member has their own thread**:
   - `/admin list` — Show configured Art/Dev admins, Art/Dev review channels, Drive folder override, and active Drive mode.
   - `/admin channel <channel> <role:Art|Dev>` — Set the channel where **Art** or **Dev** review cards are posted (if unset, falls back to DMing admins with that role).
   - `/admin drive_folder <folder_id_or_url>` — Override the Google Drive root folder per server (pass `none` to reset to env default).
-- **Persistent Two-Stage Review Cards (Art → Dev):**
-  - All four review buttons are `discord.ui.DynamicItem`s and survive bot restarts.
+- **Persistent Two-Stage Review Cards (Art → Dev) & Optional Art Handoff:**
+  - All four review buttons are `discord.ui.DynamicItem`s and survive bot restarts. Action buttons are automatically removed once a card is decided.
   - **Stage 1 (Art Review):** Each submission posts an embed to the Art review channel with **✅ Approve Art** and **🔄 Request Revision** buttons (`role='art'`).
-    - **Approve Art**: marks the submission `pending_dev`, disables the Art card (**"Art Approved — Sent to Dev"**), notifies the submitter in-thread only (no DM), and posts a Dev Review card to the Dev channel (or DMs Dev admins).
+    - **Approve Art**: if other task lists exist in the server, prompts ephemerally to route to **Send to Dev Admin (default)** or hand off to another artist's task list (otherwise routes straight to Dev):
+      - *Normal Dev route*: marks the submission `pending_dev`, marks the original task `done` silently (sync + congrats, no extra ping/DM to submitter), removes the Art card buttons, and posts a Dev Review card to the Dev channel (or DMs Dev admins).
+      - *Optional Art Handoff route*: marks the submission `approved` with `game_placement_status='skipped'`, creates a new `[Handoff] <task title>` task in the target artist's thread, marks the original task `done` silently, syncs both lists, notifies the target artist with submitter/approver/file link, removes the Art card buttons (**"Art Approved — Handed Off"**), and skips Dev Review.
     - **Request Revision**: opens a feedback modal, marks the submission `revision_requested`, and notifies the submitter in the thread **+ DM** with a gold embed showing feedback, stage (`Art Review`), links, and the submitted artwork.
   - **Stage 2 (Dev Review):** Posts **✅ Mark Implemented** and **🔄 Request Revision** buttons (`role='dev'`).
-    - **Mark Implemented**: marks the submission `implemented`, transitions the task to `done` (`🟩`), refreshes the task list, sends any configured `/congratulate` message, disables the Dev card (**"Implemented"**), refreshes the Art card, and notifies the submitter in-thread only (no DM).
+    - **Mark Implemented**: marks the submission `implemented`, transitions the task to `done` (`🟩`), refreshes the task list, sends any configured `/congratulate` message, removes the Dev card buttons (**"Implemented"**), refreshes the Art card, and notifies the submitter in-thread only (no DM).
     - **Request Revision**: opens a feedback modal, marks the submission `revision_requested`, refreshes both cards, and notifies the submitter in the thread **+ DM** with a gold embed showing feedback, stage (`Dev Review`), links, and the submitted artwork.
 
 ### 4. Optional Local Game Placement Agent API

@@ -203,9 +203,15 @@ def build_submission_embed(
 ) -> discord.Embed:
     """Build the Discord admin review embed for a task submission."""
     review_status = str(submission.get("review_status") or "pending_review")
+    forwarded_task_list_id = submission.get("forwarded_to_task_list_id")
+    forwarded_task_id = submission.get("forwarded_task_id")
+    is_handed_off = bool(forwarded_task_list_id or forwarded_task_id)
     if review_status == "implemented":
         color = discord.Color.green()
         status_title = f"✅ Submission #{submission['id']} — Implemented"
+    elif review_status == "approved" and is_handed_off:
+        color = discord.Color.green()
+        status_title = f"✅ Submission #{submission['id']} — Art Approved — Handed Off"
     elif review_status == "approved":
         color = discord.Color.green()
         status_title = f"✅ Submission #{submission['id']} — Approved"
@@ -295,6 +301,28 @@ def build_submission_embed(
         value="\n".join(placement_lines)[:1024],
         inline=False,
     )
+
+    if is_handed_off:
+        handoff_parts: list[str] = []
+        if forwarded_task_list_id is not None:
+            try:
+                target_list = db.get_task_list(int(forwarded_task_list_id))
+            except Exception:
+                target_list = None
+            if target_list:
+                handoff_parts.append(
+                    f"Thread: <#{target_list['channel_id']}> (<@{target_list['owner_user_id']}>)"
+                )
+            else:
+                handoff_parts.append(f"Task list `#{forwarded_task_list_id}`")
+        if forwarded_task_id is not None:
+            handoff_parts.append(f"New task: `[#{forwarded_task_id}]`")
+        if handoff_parts:
+            embed.add_field(
+                name="Handoff Target",
+                value="\n".join(handoff_parts)[:1024],
+                inline=False,
+            )
 
     if review_status != "pending_review":
         review_lines: list[str] = []
@@ -715,6 +743,8 @@ class TeamBot(commands.Bot):
             SubmissionReviseButton,
             SubmissionImplementButton,
             SubmissionDevReviseButton,
+            BlockerApproveDateButton,
+            BlockerDeclineDateButton,
         )
         self.tree.add_command(MeetingGroup())
         self.tree.add_command(TaskGroup())
@@ -1828,6 +1858,13 @@ class BatchEditModal(discord.ui.Modal, title="Update Deadline / Title"):
                     ephemeral=True,
                 )
             await _send_task_congrats(self.channel_id, newly_done)
+            if self.selected_status == "blocked" and self.task_ids:
+                await _maybe_send_blocker_setup(
+                    interaction,
+                    interaction.guild_id,
+                    self.channel_id,
+                    self.task_ids[0],
+                )
         except Exception:
             logger.exception("Error in BatchEditModal.on_submit for channel %s", self.channel_id)
             await _send_interaction_error(
@@ -1942,6 +1979,13 @@ class BatchEditView(discord.ui.View):
                     view=None,
                 )
             await _send_task_congrats(self.channel_id, newly_done)
+            if self.selected_status == "blocked" and self.selected_task_ids:
+                await _maybe_send_blocker_setup(
+                    interaction,
+                    interaction.guild_id,
+                    self.channel_id,
+                    self.selected_task_ids[0],
+                )
         except Exception:
             logger.exception("Error in BatchEditView.save_status_btn for channel %s", self.channel_id)
             await _send_interaction_error(
@@ -1970,6 +2014,706 @@ class BatchEditView(discord.ui.View):
                 selected_status=self.selected_status,
             )
         )
+
+
+def _format_task_list_option_label(
+    guild_id: int, task_list: dict[str, Any]
+) -> tuple[str, str]:
+    """Return (label, description) truncated cleanly to 100 chars for a guild task_list SelectOption."""
+    channel_id = int(task_list["channel_id"])
+    owner_id = int(task_list["owner_user_id"])
+    channel = bot.get_channel(channel_id)
+    channel_name = getattr(channel, "name", None) if channel is not None else None
+
+    guild = bot.get_guild(guild_id)
+    owner_obj = guild.get_member(owner_id) if guild is not None else None
+    if owner_obj is None:
+        owner_obj = bot.get_user(owner_id)
+    owner_name = getattr(owner_obj, "display_name", None) if owner_obj is not None else None
+
+    if channel_name and owner_name:
+        label = f"#{channel_name} ({owner_name})"
+        desc = f"Owner: {owner_name} • List #{task_list['id']}"
+    elif channel_name:
+        label = f"#{channel_name}"
+        desc = f"List #{task_list['id']}"
+    elif owner_name:
+        label = f"{owner_name}'s tasks"
+        desc = f"Channel {channel_id} • List #{task_list['id']}"
+    else:
+        label = f"Thread {channel_id}"
+        desc = f"List #{task_list['id']}"
+    return label[:100], desc[:100]
+
+
+def build_blocker_embed(blocker: dict[str, Any]) -> discord.Embed:
+    """Build the notification / decision embed for a task blocker record."""
+    status = str(blocker.get("status") or "pending")
+    blocker_id = blocker["id"]
+    if status == "approved":
+        color = discord.Color.green()
+        title = f"✅ Earlier Due Date Approved — Blocker #{blocker_id}"
+    elif status == "declined":
+        color = discord.Color.red()
+        title = f"❌ Earlier Due Date Declined — Blocker #{blocker_id}"
+    elif status == "resolved":
+        color = discord.Color.purple()
+        title = f"🚧 Blocker Notice — #{blocker_id}"
+    else:
+        color = discord.Color.gold()
+        title = f"📅 Earlier Due Date Request — Blocker #{blocker_id}"
+
+    embed = discord.Embed(title=title[:256], color=color)
+
+    blocked_task_id = blocker.get("blocked_task_id")
+    blocked_task = db.get_task(int(blocked_task_id)) if blocked_task_id is not None else None
+    blocked_label = (
+        f"`[#{blocked_task['id']}]` {blocked_task['title']}"
+        if blocked_task
+        else (f"`[#{blocked_task_id}]`" if blocked_task_id is not None else "Unknown task")
+    )
+    embed.add_field(
+        name="Blocked Task",
+        value=f"{blocked_label}\nRequester: <@{blocker['requester_user_id']}> in <#{blocker['blocked_channel_id']}>"[:1024],
+        inline=False,
+    )
+
+    blocking_task_id = blocker.get("blocking_task_id")
+    blocking_task = db.get_task(int(blocking_task_id)) if blocking_task_id is not None else None
+    if blocking_task:
+        blocking_label = f"`[#{blocking_task['id']}]` {blocking_task['title']}"
+    elif blocking_task_id is not None:
+        blocking_label = f"`[#{blocking_task_id}]`"
+    else:
+        blocking_label = "*(blocking task was deleted)*"
+    embed.add_field(
+        name="Blocking Task",
+        value=f"{blocking_label}\nOwner: <@{blocker['blocking_user_id']}> in <#{blocker['blocking_channel_id']}>"[:1024],
+        inline=False,
+    )
+
+    prev_dl = blocker.get("previous_deadline")
+    req_dl = blocker.get("requested_deadline")
+    if prev_dl or req_dl:
+        prev_str = format_display_date(str(prev_dl)) if prev_dl else "No deadline"
+        embed.add_field(name="Current Due Date", value=prev_str, inline=True)
+        if req_dl:
+            embed.add_field(
+                name="Requested Earlier Date",
+                value=format_display_date(str(req_dl)),
+                inline=True,
+            )
+
+    reason = blocker.get("reason")
+    if reason:
+        embed.add_field(name="Reason", value=str(reason)[:1024], inline=False)
+
+    if status in ("approved", "declined") and blocker.get("decided_by"):
+        embed.add_field(
+            name="Decision",
+            value=f"{status.capitalize()} by <@{blocker['decided_by']}>",
+            inline=False,
+        )
+
+    embed.set_footer(text=f"Blocker #{blocker_id} • Status: {status}")
+    return embed
+
+
+async def _post_blocker_notification(
+    client: TeamBot, blocker: dict[str, Any]
+) -> Optional[str]:
+    """Post a blocker notice (or due-date request with buttons) to the blocking thread, with DM fallback."""
+    blocker_id = int(blocker["id"])
+    blocking_channel_id = int(blocker["blocking_channel_id"])
+    blocking_user_id = int(blocker["blocking_user_id"])
+    embed = build_blocker_embed(blocker)
+    view = BlockerDecisionView(blocker_id, status=str(blocker.get("status") or "pending"))
+    ping_content = f"🚧 <@{blocking_user_id}> — a task is blocked on your work."
+
+    channel = await fetch_messageable(client, blocking_channel_id)
+    if channel is not None:
+        try:
+            sent_msg = await channel.send(content=ping_content, embed=embed, view=view)
+            client.db.update_task_blocker_notification(
+                blocker_id, sent_msg.channel.id, sent_msg.id
+            )
+            return f"<#{blocking_channel_id}>"
+        except discord.DiscordException as exc:
+            logger.warning(
+                "Failed to post blocker #%s notification to channel %s: %s",
+                blocker_id,
+                blocking_channel_id,
+                exc,
+            )
+
+    try:
+        owner_user = client.get_user(blocking_user_id) or await client.fetch_user(
+            blocking_user_id
+        )
+        dm_msg = await owner_user.send(content=ping_content, embed=embed, view=view)
+        client.db.update_task_blocker_notification(
+            blocker_id, dm_msg.channel.id, dm_msg.id
+        )
+        return "DM"
+    except discord.DiscordException as exc:
+        logger.warning(
+            "Failed to DM blocking owner %s for blocker #%s: %s",
+            blocking_user_id,
+            blocker_id,
+            exc,
+        )
+    return None
+
+
+class BlockerApproveDateButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"blocker:approve:(?P<id>[0-9]+)",
+):
+    def __init__(self, blocker_id: int) -> None:
+        super().__init__(
+            discord.ui.Button(
+                label="Approve New Date",
+                emoji="✅",
+                style=discord.ButtonStyle.success,
+                custom_id=f"blocker:approve:{blocker_id}",
+            )
+        )
+        self.blocker_id: int = blocker_id
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Item,
+        match: re.Match[str],
+    ) -> BlockerApproveDateButton:
+        return cls(int(match.group("id")))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        blocker = db.get_task_blocker(self.blocker_id)
+        if not blocker:
+            await interaction.response.send_message(
+                f"Blocker request `#{self.blocker_id}` was not found.", ephemeral=True
+            )
+            return
+        allowed = interaction.user.id == int(blocker["blocking_user_id"]) or is_submission_admin(
+            interaction, int(blocker["guild_id"]), role=None
+        )
+        if not allowed:
+            await interaction.response.send_message(
+                "🔒 Only the blocking task owner or an admin can approve this date change.",
+                ephemeral=True,
+            )
+            return
+        if blocker.get("status") != "pending":
+            await interaction.response.send_message(
+                f"This blocker request has already been decided (`{blocker.get('status')}`).",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            decided = db.decide_task_blocker(
+                self.blocker_id,
+                status="approved",
+                decided_by=interaction.user.id,
+            )
+            if not decided:
+                await interaction.followup.send(
+                    f"Blocker request `#{self.blocker_id}` could not be updated (already decided?).",
+                    ephemeral=True,
+                )
+                return
+
+            await sync_or_post_task_list_message(bot, int(decided["blocking_channel_id"]))
+
+            embed = build_blocker_embed(decided)
+            view = BlockerDecisionView(self.blocker_id, status="approved")
+            if interaction.message is not None:
+                try:
+                    await interaction.message.edit(embed=embed, view=view)
+                except discord.DiscordException as exc:
+                    logger.warning(
+                        "Failed to edit blocker #%s message after approval: %s",
+                        self.blocker_id,
+                        exc,
+                    )
+
+            req_dl = decided.get("requested_deadline")
+            dl_text = format_display_date(str(req_dl)) if req_dl else "updated date"
+            req_channel = await fetch_messageable(bot, int(decided["blocked_channel_id"]))
+            if req_channel is not None:
+                try:
+                    await req_channel.send(
+                        f"✅ <@{decided['requester_user_id']}>, your earlier due date request "
+                        f"(`#{self.blocker_id}`) was **approved** by {interaction.user.mention}! "
+                        f"New due date: **{dl_text}**."
+                    )
+                except discord.DiscordException as exc:
+                    logger.warning(
+                        "Failed to notify requester for approved blocker #%s: %s",
+                        self.blocker_id,
+                        exc,
+                    )
+
+            await interaction.followup.send(
+                f"✅ Approved earlier due date (**{dl_text}**) for blocker **`#{self.blocker_id}`**.",
+                ephemeral=True,
+            )
+        except Exception:
+            logger.exception("Error approving blocker #%s", self.blocker_id)
+            await _send_interaction_error(
+                interaction, "⚠️ Failed to approve blocker date request. Please try again."
+            )
+
+
+class BlockerDeclineDateButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"blocker:decline:(?P<id>[0-9]+)",
+):
+    def __init__(self, blocker_id: int) -> None:
+        super().__init__(
+            discord.ui.Button(
+                label="Decline",
+                emoji="❌",
+                style=discord.ButtonStyle.danger,
+                custom_id=f"blocker:decline:{blocker_id}",
+            )
+        )
+        self.blocker_id: int = blocker_id
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Item,
+        match: re.Match[str],
+    ) -> BlockerDeclineDateButton:
+        return cls(int(match.group("id")))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        blocker = db.get_task_blocker(self.blocker_id)
+        if not blocker:
+            await interaction.response.send_message(
+                f"Blocker request `#{self.blocker_id}` was not found.", ephemeral=True
+            )
+            return
+        allowed = interaction.user.id == int(blocker["blocking_user_id"]) or is_submission_admin(
+            interaction, int(blocker["guild_id"]), role=None
+        )
+        if not allowed:
+            await interaction.response.send_message(
+                "🔒 Only the blocking task owner or an admin can decline this date change.",
+                ephemeral=True,
+            )
+            return
+        if blocker.get("status") != "pending":
+            await interaction.response.send_message(
+                f"This blocker request has already been decided (`{blocker.get('status')}`).",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            decided = db.decide_task_blocker(
+                self.blocker_id,
+                status="declined",
+                decided_by=interaction.user.id,
+            )
+            if not decided:
+                await interaction.followup.send(
+                    f"Blocker request `#{self.blocker_id}` could not be updated (already decided?).",
+                    ephemeral=True,
+                )
+                return
+
+            embed = build_blocker_embed(decided)
+            view = BlockerDecisionView(self.blocker_id, status="declined")
+            if interaction.message is not None:
+                try:
+                    await interaction.message.edit(embed=embed, view=view)
+                except discord.DiscordException as exc:
+                    logger.warning(
+                        "Failed to edit blocker #%s message after decline: %s",
+                        self.blocker_id,
+                        exc,
+                    )
+
+            req_channel = await fetch_messageable(bot, int(decided["blocked_channel_id"]))
+            if req_channel is not None:
+                try:
+                    await req_channel.send(
+                        f"❌ <@{decided['requester_user_id']}>, your earlier due date request "
+                        f"(`#{self.blocker_id}`) was **declined** by {interaction.user.mention}. "
+                        "The current due date remains unchanged."
+                    )
+                except discord.DiscordException as exc:
+                    logger.warning(
+                        "Failed to notify requester for declined blocker #%s: %s",
+                        self.blocker_id,
+                        exc,
+                    )
+
+            await interaction.followup.send(
+                f"❌ Declined earlier due date request for blocker **`#{self.blocker_id}`**.",
+                ephemeral=True,
+            )
+        except Exception:
+            logger.exception("Error declining blocker #%s", self.blocker_id)
+            await _send_interaction_error(
+                interaction, "⚠️ Failed to decline blocker date request. Please try again."
+            )
+
+
+class BlockerDecisionView(discord.ui.View):
+    def __init__(self, blocker_id: int, *, status: str = "pending") -> None:
+        super().__init__(timeout=None)
+        if status == "pending":
+            self.add_item(BlockerApproveDateButton(blocker_id))
+            self.add_item(BlockerDeclineDateButton(blocker_id))
+
+
+class BlockerDueDateModal(discord.ui.Modal, title="Request Earlier Due Date"):
+    date_input = discord.ui.TextInput(
+        label="Earlier due date (MM/DD/YY or YYYY-MM-DD)",
+        placeholder="e.g. 01/10/27 or 2027-01-10",
+        required=True,
+        max_length=20,
+    )
+    reason_input = discord.ui.TextInput(
+        label="Reason (optional)",
+        style=discord.TextStyle.paragraph,
+        placeholder="Why do you need this earlier?",
+        required=False,
+        max_length=500,
+    )
+
+    def __init__(
+        self,
+        *,
+        guild_id: int,
+        blocked_task_id: int,
+        blocked_channel_id: int,
+        blocking_task_id: int,
+        blocking_channel_id: int,
+        blocking_user_id: int,
+        previous_deadline: Optional[str],
+    ) -> None:
+        super().__init__()
+        self.guild_id = guild_id
+        self.blocked_task_id = blocked_task_id
+        self.blocked_channel_id = blocked_channel_id
+        self.blocking_task_id = blocking_task_id
+        self.blocking_channel_id = blocking_channel_id
+        self.blocking_user_id = blocking_user_id
+        self.previous_deadline = previous_deadline
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        raw_date = self.date_input.value.strip()
+        try:
+            requested_iso = parse_deadline_date(raw_date)
+        except ValueError:
+            await interaction.response.send_message(
+                "Invalid date format. Please use `MM/DD/YY` or `YYYY-MM-DD`.",
+                ephemeral=True,
+            )
+            return
+
+        if self.previous_deadline and requested_iso >= self.previous_deadline:
+            await interaction.response.send_message(
+                f"Requested date (**{format_display_date(requested_iso)}**) must be earlier than the current due date "
+                f"(**{format_display_date(self.previous_deadline)}**).",
+                ephemeral=True,
+            )
+            return
+
+        reason = self.reason_input.value.strip() or None
+        await interaction.response.defer(ephemeral=True)
+        try:
+            blocker_id = db.create_task_blocker(
+                guild_id=self.guild_id,
+                blocked_task_id=self.blocked_task_id,
+                blocking_task_id=self.blocking_task_id,
+                blocked_channel_id=self.blocked_channel_id,
+                blocking_channel_id=self.blocking_channel_id,
+                requester_user_id=interaction.user.id,
+                blocking_user_id=self.blocking_user_id,
+                previous_deadline=self.previous_deadline,
+                requested_deadline=requested_iso,
+                reason=reason,
+                status="pending",
+            )
+            blocker = db.get_task_blocker(blocker_id)
+            assert blocker is not None
+            target = await _post_blocker_notification(bot, blocker)
+            if target:
+                await interaction.followup.send(
+                    f"📅 Sent earlier due date request (`#{blocker_id}`) for **{format_display_date(requested_iso)}** to {target}.",
+                    ephemeral=True,
+                )
+            else:
+                await interaction.followup.send(
+                    f"⚠️ Recorded blocker request (`#{blocker_id}`), but could not reach <@{self.blocking_user_id}> in their thread or via DM.",
+                    ephemeral=True,
+                )
+        except Exception:
+            logger.exception("Error in BlockerDueDateModal.on_submit")
+            await _send_interaction_error(
+                interaction,
+                "⚠️ Failed to send earlier due date request. Please try again.",
+            )
+
+
+class BlockerPersonSelect(discord.ui.Select):
+    def __init__(self, guild_id: int, other_lists: list[dict[str, Any]]) -> None:
+        options = []
+        for tl in other_lists[:25]:
+            label, desc = _format_task_list_option_label(guild_id, tl)
+            options.append(
+                discord.SelectOption(
+                    label=label,
+                    description=desc,
+                    value=str(tl["id"]),
+                    emoji="👤",
+                )
+            )
+        super().__init__(
+            placeholder="1. Select the person/thread blocking you...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=0,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        assert isinstance(self.view, BlockerSetupView)
+        selected_list_id = int(self.values[0])
+        self.view.selected_blocking_list_id = selected_list_id
+        self.view.selected_blocking_task_id = None
+        for opt in self.options:
+            opt.default = opt.value == str(selected_list_id)
+        self.view.rebuild_task_select()
+        await interaction.response.edit_message(view=self.view)
+
+
+class BlockerTaskSelect(discord.ui.Select):
+    def __init__(self, open_tasks: list[dict[str, Any]], *, disabled: bool = False) -> None:
+        if disabled or not open_tasks:
+            placeholder = (
+                "2. Select a person above first..."
+                if disabled
+                else "2. No open tasks in that thread."
+            )
+            options = [discord.SelectOption(label="None", value="__none__")]
+            super().__init__(
+                placeholder=placeholder,
+                min_values=1,
+                max_values=1,
+                options=options,
+                disabled=True,
+                row=1,
+            )
+        else:
+            options = []
+            for t in open_tasks[:25]:
+                desc = (
+                    f"{t['status']} | Due {format_display_date(t['deadline'])}"
+                    if t.get("deadline")
+                    else f"{t['status']} | No deadline"
+                )
+                options.append(
+                    discord.SelectOption(
+                        label=f"#{t['id']} {t['title']}"[:100],
+                        description=desc[:100],
+                        value=str(t["id"]),
+                    )
+                )
+            super().__init__(
+                placeholder="2. Select the blocking task...",
+                min_values=1,
+                max_values=1,
+                options=options,
+                row=1,
+            )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        assert isinstance(self.view, BlockerSetupView)
+        val = self.values[0]
+        if val == "__none__":
+            self.view.selected_blocking_task_id = None
+        else:
+            self.view.selected_blocking_task_id = int(val)
+            for opt in self.options:
+                opt.default = opt.value == val
+        await interaction.response.defer()
+
+
+class BlockerSetupView(discord.ui.View):
+    def __init__(
+        self,
+        *,
+        guild_id: int,
+        blocked_task_id: int,
+        blocked_channel_id: int,
+        other_lists: list[dict[str, Any]],
+    ) -> None:
+        super().__init__(timeout=180)
+        self.guild_id = guild_id
+        self.blocked_task_id = blocked_task_id
+        self.blocked_channel_id = blocked_channel_id
+        self.other_lists = other_lists
+        self.selected_blocking_list_id: Optional[int] = None
+        self.selected_blocking_task_id: Optional[int] = None
+        self.task_select: Optional[BlockerTaskSelect] = None
+
+        self.add_item(BlockerPersonSelect(guild_id, other_lists))
+        self.rebuild_task_select()
+
+    def rebuild_task_select(self) -> None:
+        if self.task_select is not None:
+            self.remove_item(self.task_select)
+        if self.selected_blocking_list_id is None:
+            self.task_select = BlockerTaskSelect([], disabled=True)
+        else:
+            open_tasks = [
+                t
+                for t in db.get_tasks_for_list(self.selected_blocking_list_id)
+                if t["status"] != "done"
+            ]
+            self.task_select = BlockerTaskSelect(open_tasks, disabled=False)
+        self.add_item(self.task_select)
+
+    @discord.ui.button(
+        label="Notify Blocker",
+        emoji="🔔",
+        style=discord.ButtonStyle.primary,
+        row=2,
+    )
+    async def notify_blocker_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if self.selected_blocking_list_id is None or self.selected_blocking_task_id is None:
+            await interaction.response.send_message(
+                "Please select both the person/thread (step 1) and the blocking task (step 2).",
+                ephemeral=True,
+            )
+            return
+        blocking_list = db.get_task_list(self.selected_blocking_list_id)
+        blocking_task = db.get_task(self.selected_blocking_task_id)
+        if not blocking_list or not blocking_task:
+            await interaction.response.send_message(
+                "Selected task or thread no longer exists.", ephemeral=True
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            blocker_id = db.create_task_blocker(
+                guild_id=self.guild_id,
+                blocked_task_id=self.blocked_task_id,
+                blocking_task_id=self.selected_blocking_task_id,
+                blocked_channel_id=self.blocked_channel_id,
+                blocking_channel_id=int(blocking_list["channel_id"]),
+                requester_user_id=interaction.user.id,
+                blocking_user_id=int(blocking_list["owner_user_id"]),
+                previous_deadline=blocking_task.get("deadline"),
+                requested_deadline=None,
+                reason=None,
+                status="resolved",
+            )
+            blocker = db.get_task_blocker(blocker_id)
+            assert blocker is not None
+            target = await _post_blocker_notification(bot, blocker)
+            msg = (
+                f"🔔 Notified <@{blocking_list['owner_user_id']}> in {target} (blocker `#{blocker_id}`)."
+                if target
+                else f"⚠️ Recorded blocker `#{blocker_id}`, but could not reach <@{blocking_list['owner_user_id']}>."
+            )
+            await interaction.edit_original_response(content=msg, view=None)
+        except Exception:
+            logger.exception("Error in BlockerSetupView.notify_blocker_btn")
+            await _send_interaction_error(
+                interaction, "⚠️ Failed to send blocker notification. Please try again."
+            )
+
+    @discord.ui.button(
+        label="Request Earlier Date & Notify",
+        emoji="📅",
+        style=discord.ButtonStyle.success,
+        row=2,
+    )
+    async def request_date_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if self.selected_blocking_list_id is None or self.selected_blocking_task_id is None:
+            await interaction.response.send_message(
+                "Please select both the person/thread (step 1) and the blocking task (step 2).",
+                ephemeral=True,
+            )
+            return
+        blocking_list = db.get_task_list(self.selected_blocking_list_id)
+        blocking_task = db.get_task(self.selected_blocking_task_id)
+        if not blocking_list or not blocking_task:
+            await interaction.response.send_message(
+                "Selected task or thread no longer exists.", ephemeral=True
+            )
+            return
+        await interaction.response.send_modal(
+            BlockerDueDateModal(
+                guild_id=self.guild_id,
+                blocked_task_id=self.blocked_task_id,
+                blocked_channel_id=self.blocked_channel_id,
+                blocking_task_id=self.selected_blocking_task_id,
+                blocking_channel_id=int(blocking_list["channel_id"]),
+                blocking_user_id=int(blocking_list["owner_user_id"]),
+                previous_deadline=blocking_task.get("deadline"),
+            )
+        )
+
+    @discord.ui.button(
+        label="Skip",
+        style=discord.ButtonStyle.secondary,
+        row=2,
+    )
+    async def skip_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await interaction.response.edit_message(
+            content="Skipped blocker notification.", view=None
+        )
+
+
+async def _maybe_send_blocker_setup(
+    interaction: discord.Interaction,
+    guild_id: Optional[int],
+    channel_id: int,
+    blocked_task_id: int,
+) -> None:
+    """Send optional ephemeral BlockerSetupView when a task is set to blocked and other guild task lists exist."""
+    if not guild_id:
+        return
+    other_lists = [
+        tl
+        for tl in db.list_task_lists_for_guild(guild_id)
+        if int(tl["channel_id"]) != int(channel_id)
+    ]
+    if not other_lists:
+        return
+    task_row = db.get_task(blocked_task_id)
+    task_label = f"`[#{blocked_task_id}]` {task_row['title']}" if task_row else f"`[#{blocked_task_id}]`"
+    view = BlockerSetupView(
+        guild_id=guild_id,
+        blocked_task_id=blocked_task_id,
+        blocked_channel_id=channel_id,
+        other_lists=other_lists,
+    )
+    await interaction.followup.send(
+        f"🟪 Task {task_label} is now **Blocked**. Optionally notify whoever is blocking it (or request an earlier due date):",
+        view=view,
+        ephemeral=True,
+    )
 
 
 class ConfirmClearView(discord.ui.View):
@@ -2749,6 +3493,319 @@ class RevisionModal(discord.ui.Modal, title="Request Revision"):
             )
 
 
+async def _execute_art_approve_to_dev(
+    interaction: discord.Interaction,
+    submission_id: int,
+    source_message: Optional[discord.Message],
+) -> None:
+    """Normal Art approval route: move submission to pending_dev, mark original task done silently, and post Dev card."""
+    reviewed = db.review_submission(
+        submission_id,
+        status="pending_dev",
+        admin_id=interaction.user.id,
+    )
+    if not reviewed:
+        latest = db.get_submission(submission_id)
+        if latest and latest.get("review_status") in (
+            "pending_dev",
+            "approved",
+            "implemented",
+        ):
+            await interaction.followup.send(
+                "This submission has already been approved at Art Review.",
+                ephemeral=True,
+            )
+            await bot.refresh_submission_notification(submission_id)
+        else:
+            await interaction.followup.send(
+                f"Submission `#{submission_id}` could not be updated.",
+                ephemeral=True,
+            )
+        return
+
+    transitioned = False
+    task_id = reviewed.get("task_id")
+    if task_id is not None:
+        task_row = db.get_task(int(task_id))
+        if task_row and task_row["status"] != "done":
+            db.update_task(int(task_id), status="done")
+            transitioned = True
+
+    if transitioned:
+        await sync_or_post_task_list_message(bot, int(reviewed["channel_id"]))
+        await _send_task_congrats(int(reviewed["channel_id"]), 1)
+
+    embed = build_submission_embed(reviewed, drive_status=bot.drive.status())
+    view = SubmissionReviewView(submission_id, review_status="pending_dev")
+
+    skip_msg_id: Optional[int] = None
+    if source_message is not None:
+        try:
+            await source_message.edit(embed=embed, view=view)
+            skip_msg_id = source_message.id
+        except discord.DiscordException as exc:
+            logger.warning(
+                "Failed to edit art approval message for submission #%s: %s",
+                submission_id,
+                exc,
+            )
+    if skip_msg_id != reviewed.get("discord_notification_msg_id"):
+        await bot.refresh_submission_notification(
+            submission_id, skip_message_id=skip_msg_id
+        )
+
+    dev_target = await _post_dev_review_card(bot, reviewed)
+
+    done_suffix = " The task has been marked **Done** (🟩)." if transitioned else ""
+    dev_info = (
+        f" Sent to Dev Review ({dev_target})."
+        if dev_target
+        else " ⚠️ No dev notification channel or reachable dev admins configured yet."
+    )
+    await interaction.followup.send(
+        f"✅ Art approved for submission **`#{submission_id}`**.{done_suffix}{dev_info}",
+        ephemeral=True,
+    )
+
+
+async def _execute_art_handoff(
+    interaction: discord.Interaction,
+    submission_id: int,
+    target_task_list_id: int,
+    source_message: Optional[discord.Message],
+) -> None:
+    """Art handoff route: forward approved submission as a new task in another artist's list and skip Dev Admin."""
+    sub = db.get_submission(submission_id)
+    if not sub:
+        await interaction.followup.send(
+            f"Submission `#{submission_id}` was not found.", ephemeral=True
+        )
+        return
+    target_list = db.get_task_list(target_task_list_id)
+    if not target_list:
+        await interaction.followup.send(
+            f"Target task list `#{target_task_list_id}` was not found.", ephemeral=True
+        )
+        return
+
+    new_title = f"[Handoff] {sub['task_title']}"[:200]
+    handoff_result = db.handoff_submission(
+        submission_id,
+        admin_id=interaction.user.id,
+        target_task_list_id=target_task_list_id,
+        new_task_title=new_title,
+    )
+    if not handoff_result:
+        latest = db.get_submission(submission_id)
+        if latest and latest.get("review_status") in (
+            "pending_dev",
+            "approved",
+            "implemented",
+        ):
+            await interaction.followup.send(
+                "This submission has already been approved at Art Review.",
+                ephemeral=True,
+            )
+            await bot.refresh_submission_notification(submission_id)
+        else:
+            await interaction.followup.send(
+                f"Submission `#{submission_id}` could not be handed off.",
+                ephemeral=True,
+            )
+        return
+
+    reviewed = handoff_result["submission"]
+    forwarded_task = handoff_result["forwarded_task"]
+
+    transitioned = False
+    task_id = reviewed.get("task_id")
+    if task_id is not None:
+        task_row = db.get_task(int(task_id))
+        if task_row and task_row["status"] != "done":
+            db.update_task(int(task_id), status="done")
+            transitioned = True
+
+    if transitioned:
+        await sync_or_post_task_list_message(bot, int(reviewed["channel_id"]))
+        await _send_task_congrats(int(reviewed["channel_id"]), 1)
+
+    target_channel_id = int(target_list["channel_id"])
+    await sync_or_post_task_list_message(bot, target_channel_id)
+
+    target_channel = await fetch_messageable(bot, target_channel_id)
+    if target_channel is not None:
+        owner_id = target_list.get("owner_user_id")
+        ping = f"<@{owner_id}> " if owner_id else ""
+        file_url = (
+            reviewed.get("drive_file_url")
+            or reviewed.get("drive_folder_url")
+            or reviewed.get("original_url")
+        )
+        link_line = (
+            f"\nFile: {_format_link_or_code('View Submitted File', str(file_url))}"
+            if file_url
+            else ""
+        )
+        try:
+            await target_channel.send(
+                f"🎨 {ping}Art handoff! Submission **`#{submission_id}`** "
+                f"(for **{reviewed['task_title']}** by <@{reviewed['submitter_id']}>) "
+                f"was approved and handed off to you by {interaction.user.mention}.\n"
+                f"New task added: **`[#{forwarded_task['id']}]` {forwarded_task['title']}**{link_line}"
+            )
+        except discord.DiscordException as exc:
+            logger.warning(
+                "Failed to post art handoff notice in channel %s for submission #%s: %s",
+                target_channel_id,
+                submission_id,
+                exc,
+            )
+
+    embed = build_submission_embed(reviewed, drive_status=bot.drive.status())
+    view = SubmissionReviewView(submission_id, review_status="approved")
+
+    skip_msg_id: Optional[int] = None
+    if source_message is not None:
+        try:
+            await source_message.edit(embed=embed, view=view)
+            skip_msg_id = source_message.id
+        except discord.DiscordException as exc:
+            logger.warning(
+                "Failed to edit art handoff message for submission #%s: %s",
+                submission_id,
+                exc,
+            )
+    if skip_msg_id != reviewed.get("discord_notification_msg_id"):
+        await bot.refresh_submission_notification(
+            submission_id, skip_message_id=skip_msg_id
+        )
+
+    done_suffix = " The original task has been marked **Done** (🟩)." if transitioned else ""
+    await interaction.followup.send(
+        f"✅ Art approved and handed off submission **`#{submission_id}`** to <#{target_channel_id}> "
+        f"(new task `[#{forwarded_task['id']}]`).{done_suffix} Skipped Dev Review.",
+        ephemeral=True,
+    )
+
+
+class ArtApproveRouteSelect(discord.ui.Select):
+    def __init__(self, guild_id: int, other_lists: list[dict[str, Any]]) -> None:
+        options = [
+            discord.SelectOption(
+                label="Send to Dev Admin (default)",
+                description="Standard route: mark art approved and forward to Dev Review",
+                value="dev",
+                emoji="🛠️",
+                default=True,
+            )
+        ]
+        for tl in other_lists[:24]:
+            label, desc = _format_task_list_option_label(guild_id, tl)
+            options.append(
+                discord.SelectOption(
+                    label=label,
+                    description=desc,
+                    value=str(tl["id"]),
+                    emoji="🎨",
+                )
+            )
+        super().__init__(
+            placeholder="Route after art approval...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=0,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        assert isinstance(self.view, ArtApproveRouteView)
+        chosen = self.values[0]
+        self.view.selected_target = chosen
+        for opt in self.options:
+            opt.default = opt.value == chosen
+        await interaction.response.defer()
+
+
+class ArtApproveRouteView(discord.ui.View):
+    def __init__(
+        self,
+        submission_id: int,
+        guild_id: int,
+        other_lists: list[dict[str, Any]],
+        *,
+        source_message: Optional[discord.Message] = None,
+    ) -> None:
+        super().__init__(timeout=180)
+        self.submission_id = submission_id
+        self.guild_id = guild_id
+        self.source_message = source_message
+        self.selected_target: str = "dev"
+        self.add_item(ArtApproveRouteSelect(guild_id, other_lists))
+
+    @discord.ui.button(
+        label="Confirm Approval",
+        emoji="✅",
+        style=discord.ButtonStyle.success,
+        row=1,
+    )
+    async def confirm_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        sub = db.get_submission(self.submission_id)
+        if not sub:
+            await interaction.response.edit_message(
+                content=f"Submission `#{self.submission_id}` was not found.",
+                view=None,
+            )
+            return
+        if not is_submission_admin(interaction, int(sub["guild_id"]), role="art"):
+            await interaction.response.send_message(ART_ADMIN_ONLY_ERROR, ephemeral=True)
+            return
+        if sub.get("review_status") in ("pending_dev", "approved", "implemented"):
+            await interaction.response.edit_message(
+                content="This submission has already been approved at Art Review.",
+                view=None,
+            )
+            await bot.refresh_submission_notification(self.submission_id)
+            return
+
+        await interaction.response.edit_message(
+            content="⏳ Processing art approval...", view=None
+        )
+        try:
+            if self.selected_target == "dev":
+                await _execute_art_approve_to_dev(
+                    interaction, self.submission_id, self.source_message
+                )
+            else:
+                await _execute_art_handoff(
+                    interaction,
+                    self.submission_id,
+                    int(self.selected_target),
+                    self.source_message,
+                )
+        except Exception:
+            logger.exception(
+                "Error confirming art approval for submission #%s", self.submission_id
+            )
+            await _send_interaction_error(
+                interaction,
+                "⚠️ Failed to approve submission. Please try again.",
+            )
+
+    @discord.ui.button(
+        label="Cancel",
+        style=discord.ButtonStyle.secondary,
+        row=1,
+    )
+    async def cancel_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await interaction.response.edit_message(
+            content="Art approval cancelled.", view=None
+        )
+
+
 class SubmissionApproveButton(
     discord.ui.DynamicItem[discord.ui.Button],
     template=r"sub:approve:(?P<id>[0-9]+)",
@@ -2798,78 +3855,30 @@ class SubmissionApproveButton(
             await bot.refresh_submission_notification(self.submission_id)
             return
 
+        guild_id = int(sub["guild_id"])
+        other_lists = [
+            tl
+            for tl in db.list_task_lists_for_guild(guild_id)
+            if int(tl["channel_id"]) != int(sub["channel_id"])
+        ]
+        if other_lists:
+            view = ArtApproveRouteView(
+                self.submission_id,
+                guild_id,
+                other_lists,
+                source_message=interaction.message,
+            )
+            await interaction.response.send_message(
+                f"Choose where to send submission **`#{self.submission_id}`** after Art Approval:",
+                view=view,
+                ephemeral=True,
+            )
+            return
+
         await interaction.response.defer(ephemeral=True)
         try:
-            reviewed = db.review_submission(
-                self.submission_id,
-                status="pending_dev",
-                admin_id=interaction.user.id,
-            )
-            if not reviewed:
-                latest = db.get_submission(self.submission_id)
-                if latest and latest.get("review_status") in (
-                    "pending_dev",
-                    "approved",
-                    "implemented",
-                ):
-                    await interaction.followup.send(
-                        "This submission has already been approved at Art Review.",
-                        ephemeral=True,
-                    )
-                    await bot.refresh_submission_notification(self.submission_id)
-                else:
-                    await interaction.followup.send(
-                        f"Submission `#{self.submission_id}` could not be updated.",
-                        ephemeral=True,
-                    )
-                return
-
-            transitioned = False
-            task_id = reviewed.get("task_id")
-            if task_id is not None:
-                task_row = db.get_task(int(task_id))
-                if task_row and task_row["status"] != "done":
-                    db.update_task(int(task_id), status="done")
-                    transitioned = True
-
-            if transitioned:
-                await sync_or_post_task_list_message(bot, int(reviewed["channel_id"]))
-                await _send_task_congrats(int(reviewed["channel_id"]), 1)
-
-            embed = build_submission_embed(
-                reviewed, drive_status=bot.drive.status()
-            )
-            view = SubmissionReviewView(
-                self.submission_id, review_status="pending_dev"
-            )
-
-            skip_msg_id: Optional[int] = None
-            if interaction.message is not None:
-                try:
-                    await interaction.message.edit(embed=embed, view=view)
-                    skip_msg_id = interaction.message.id
-                except discord.DiscordException as exc:
-                    logger.warning(
-                        "Failed to edit art approval message for submission #%s: %s",
-                        self.submission_id,
-                        exc,
-                    )
-            if skip_msg_id != reviewed.get("discord_notification_msg_id"):
-                await bot.refresh_submission_notification(
-                    self.submission_id, skip_message_id=skip_msg_id
-                )
-
-            dev_target = await _post_dev_review_card(bot, reviewed)
-
-            done_suffix = " The task has been marked **Done** (🟩)." if transitioned else ""
-            dev_info = (
-                f" Sent to Dev Review ({dev_target})."
-                if dev_target
-                else " ⚠️ No dev notification channel or reachable dev admins configured yet."
-            )
-            await interaction.followup.send(
-                f"✅ Art approved for submission **`#{self.submission_id}`**.{done_suffix}{dev_info}",
-                ephemeral=True,
+            await _execute_art_approve_to_dev(
+                interaction, self.submission_id, interaction.message
             )
         except Exception:
             logger.exception(
@@ -3126,19 +4135,13 @@ class SubmissionReviewView(discord.ui.View):
         review_status: str = "pending_review",
     ) -> None:
         super().__init__(timeout=None)
-        disabled = review_status in ("pending_dev", "approved", "implemented")
-        if review_status in ("pending_dev", "implemented"):
-            approve_label = "Art Approved — Sent to Dev"
-        elif review_status == "approved":
-            approve_label = "Approved"
-        else:
-            approve_label = "Approve Art"
-        self.add_item(
-            SubmissionApproveButton(
-                submission_id, disabled=disabled, label=approve_label
+        if review_status == "pending_review":
+            self.add_item(
+                SubmissionApproveButton(
+                    submission_id, disabled=False, label="Approve Art"
+                )
             )
-        )
-        self.add_item(SubmissionReviseButton(submission_id, disabled=disabled))
+            self.add_item(SubmissionReviseButton(submission_id, disabled=False))
 
 
 class SubmissionDevReviewView(discord.ui.View):
@@ -3149,16 +4152,13 @@ class SubmissionDevReviewView(discord.ui.View):
         review_status: str = "pending_dev",
     ) -> None:
         super().__init__(timeout=None)
-        disabled = review_status != "pending_dev"
-        implement_label = (
-            "Implemented" if review_status == "implemented" else "Mark Implemented"
-        )
-        self.add_item(
-            SubmissionImplementButton(
-                submission_id, disabled=disabled, label=implement_label
+        if review_status == "pending_dev":
+            self.add_item(
+                SubmissionImplementButton(
+                    submission_id, disabled=False, label="Mark Implemented"
+                )
             )
-        )
-        self.add_item(SubmissionDevReviseButton(submission_id, disabled=disabled))
+            self.add_item(SubmissionDevReviseButton(submission_id, disabled=False))
 
 
 class TaskListActionsView(discord.ui.View):

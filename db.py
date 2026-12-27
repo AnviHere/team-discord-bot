@@ -9,6 +9,7 @@ from logic import ParsedTaskLine
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "bot.db"
 VALID_ADMIN_ROLES = ("art", "dev")
+VALID_BLOCKER_STATUSES = ("pending", "approved", "declined", "resolved")
 
 
 def _validate_admin_role(role: str) -> str:
@@ -17,6 +18,14 @@ def _validate_admin_role(role: str) -> str:
             f"Invalid admin role {role!r}; expected one of {VALID_ADMIN_ROLES}"
         )
     return role
+
+
+def _validate_blocker_status(status: str) -> str:
+    if status not in VALID_BLOCKER_STATUSES:
+        raise ValueError(
+            f"Invalid blocker status {status!r}; expected one of {VALID_BLOCKER_STATUSES}"
+        )
+    return status
 
 
 class Database:
@@ -322,6 +331,57 @@ class Database:
                     """
                 )
 
+            submission_cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(submissions)").fetchall()
+            }
+            if "forwarded_to_task_list_id" not in submission_cols:
+                conn.execute(
+                    "ALTER TABLE submissions ADD COLUMN forwarded_to_task_list_id INTEGER"
+                )
+            if "forwarded_task_id" not in submission_cols:
+                conn.execute(
+                    "ALTER TABLE submissions ADD COLUMN forwarded_task_id INTEGER"
+                )
+            if "forwarded_at" not in submission_cols:
+                conn.execute(
+                    "ALTER TABLE submissions ADD COLUMN forwarded_at TEXT"
+                )
+
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS task_blockers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    blocked_task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    blocking_task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+                    blocked_channel_id INTEGER NOT NULL,
+                    blocking_channel_id INTEGER NOT NULL,
+                    requester_user_id INTEGER NOT NULL,
+                    blocking_user_id INTEGER NOT NULL,
+                    previous_deadline TEXT,
+                    requested_deadline TEXT,
+                    reason TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'declined', 'resolved')),
+                    notification_channel_id INTEGER,
+                    notification_msg_id INTEGER,
+                    decided_by INTEGER,
+                    decided_at TEXT,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_task_blockers_guild_status
+                    ON task_blockers(guild_id, status);
+
+                CREATE INDEX IF NOT EXISTS idx_task_blockers_blocked
+                    ON task_blockers(blocked_task_id);
+
+                CREATE INDEX IF NOT EXISTS idx_task_blockers_blocking
+                    ON task_blockers(blocking_task_id);
+                """
+            )
+
     # ------------------------------------------------------------------
     # Meetings
     # ------------------------------------------------------------------
@@ -459,6 +519,22 @@ class Database:
         with self.connect() as conn:
             rows = conn.execute("SELECT * FROM task_lists").fetchall()
             return [dict(r) for r in rows]
+
+    def list_task_lists_for_guild(self, guild_id: int) -> list[dict]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM task_lists WHERE guild_id = ? ORDER BY id ASC",
+                (guild_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_task_list(self, task_list_id: int) -> Optional[dict]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM task_lists WHERE id = ?",
+                (task_list_id,),
+            ).fetchone()
+            return dict(row) if row else None
 
     def update_task_list_bot_message(
         self,
@@ -1270,4 +1346,240 @@ class Database:
                 (submission_id,),
             ).fetchone()
             return dict(row) if row else None
+
+    def handoff_submission(
+        self,
+        submission_id: int,
+        *,
+        admin_id: int,
+        target_task_list_id: int,
+        new_task_title: str,
+        new_task_deadline: Optional[str] = None,
+        review_note: Optional[str] = None,
+    ) -> Optional[dict]:
+        cleaned_note = review_note.strip() if isinstance(review_note, str) else review_note
+        if cleaned_note == "":
+            cleaned_note = None
+        with self.connect() as conn:
+            sub_meta = conn.execute(
+                "SELECT guild_id FROM submissions WHERE id = ?",
+                (submission_id,),
+            ).fetchone()
+            if not sub_meta:
+                return None
+
+            target_list = conn.execute(
+                "SELECT id FROM task_lists WHERE id = ? AND guild_id = ?",
+                (target_task_list_id, sub_meta["guild_id"]),
+            ).fetchone()
+            if not target_list:
+                return None
+
+            cur = conn.execute(
+                """
+                UPDATE submissions
+                SET review_status = 'approved',
+                    game_placement_status = 'skipped',
+                    admin_id = ?,
+                    review_note = ?,
+                    reviewed_at = CURRENT_TIMESTAMP,
+                    forwarded_to_task_list_id = ?,
+                    forwarded_at = CURRENT_TIMESTAMP,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND review_status NOT IN ('pending_dev', 'approved', 'implemented')
+                """,
+                (admin_id, cleaned_note, target_task_list_id, submission_id),
+            )
+            if cur.rowcount == 0:
+                return None
+
+            task_cur = conn.execute(
+                """
+                INSERT INTO tasks (task_list_id, title, status, deadline)
+                VALUES (?, ?, 'todo', ?)
+                """,
+                (target_task_list_id, new_task_title, new_task_deadline),
+            )
+            new_task_id = int(task_cur.lastrowid)
+
+            conn.execute(
+                """
+                UPDATE submissions
+                SET forwarded_task_id = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (new_task_id, submission_id),
+            )
+
+            sub_row = conn.execute(
+                "SELECT * FROM submissions WHERE id = ?",
+                (submission_id,),
+            ).fetchone()
+            task_row = conn.execute(
+                "SELECT * FROM tasks WHERE id = ?",
+                (new_task_id,),
+            ).fetchone()
+            return {
+                "submission": dict(sub_row),
+                "forwarded_task": dict(task_row),
+            }
+
+    # ------------------------------------------------------------------
+    # Task Blockers
+    # ------------------------------------------------------------------
+    def create_task_blocker(
+        self,
+        *,
+        guild_id: int,
+        blocked_task_id: int,
+        blocking_task_id: Optional[int],
+        blocked_channel_id: int,
+        blocking_channel_id: int,
+        requester_user_id: int,
+        blocking_user_id: int,
+        previous_deadline: Optional[str] = None,
+        requested_deadline: Optional[str] = None,
+        reason: Optional[str] = None,
+        status: str = "pending",
+    ) -> int:
+        _validate_blocker_status(status)
+        cleaned_reason = reason.strip() if isinstance(reason, str) else reason
+        if cleaned_reason == "":
+            cleaned_reason = None
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO task_blockers (
+                    guild_id,
+                    blocked_task_id,
+                    blocking_task_id,
+                    blocked_channel_id,
+                    blocking_channel_id,
+                    requester_user_id,
+                    blocking_user_id,
+                    previous_deadline,
+                    requested_deadline,
+                    reason,
+                    status
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    guild_id,
+                    blocked_task_id,
+                    blocking_task_id,
+                    blocked_channel_id,
+                    blocking_channel_id,
+                    requester_user_id,
+                    blocking_user_id,
+                    previous_deadline,
+                    requested_deadline,
+                    cleaned_reason,
+                    status,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def get_task_blocker(self, blocker_id: int) -> Optional[dict]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM task_blockers WHERE id = ?",
+                (blocker_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def update_task_blocker_notification(
+        self, blocker_id: int, channel_id: int, message_id: int
+    ) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE task_blockers
+                SET notification_channel_id = ?,
+                    notification_msg_id = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (channel_id, message_id, blocker_id),
+            )
+            return cur.rowcount > 0
+
+    def decide_task_blocker(
+        self,
+        blocker_id: int,
+        *,
+        status: str,
+        decided_by: int,
+    ) -> Optional[dict]:
+        if status not in ("approved", "declined", "resolved"):
+            raise ValueError(
+                f"Invalid blocker decision status {status!r}; expected 'approved', 'declined', or 'resolved'"
+            )
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE task_blockers
+                SET status = ?,
+                    decided_by = ?,
+                    decided_at = CURRENT_TIMESTAMP,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND status = 'pending'
+                """,
+                (status, decided_by, blocker_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT * FROM task_blockers WHERE id = ?",
+                (blocker_id,),
+            ).fetchone()
+            if not row:
+                return None
+            blocker = dict(row)
+            if (
+                status == "approved"
+                and blocker["blocking_task_id"] is not None
+                and blocker["requested_deadline"]
+            ):
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET deadline = ?,
+                        ping_3d_sent = 0,
+                        ping_0d_sent = 0,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                    """,
+                    (blocker["requested_deadline"], blocker["blocking_task_id"]),
+                )
+            return blocker
+
+    def list_blockers_for_task(
+        self, task_id: int, *, status: Optional[str] = None
+    ) -> list[dict]:
+        if status is not None:
+            _validate_blocker_status(status)
+        with self.connect() as conn:
+            if status is None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM task_blockers
+                    WHERE blocked_task_id = ? OR blocking_task_id = ?
+                    ORDER BY created_at DESC, id DESC
+                    """,
+                    (task_id, task_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM task_blockers
+                    WHERE (blocked_task_id = ? OR blocking_task_id = ?)
+                      AND status = ?
+                    ORDER BY created_at DESC, id DESC
+                    """,
+                    (task_id, task_id, status),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
 
