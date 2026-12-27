@@ -1043,32 +1043,69 @@ class Database:
             )
             return cur.rowcount > 0
 
-    def list_pending_placement_submissions(self, limit: int = 10) -> list[dict]:
+    def list_pending_placement_submissions(
+        self,
+        limit: int = 10,
+        *,
+        review_statuses: Optional[tuple[str, ...]] = ("pending_dev", "approved"),
+    ) -> list[dict]:
         clamped_limit = max(0, int(limit))
         with self.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM submissions
-                WHERE game_placement_status = 'queued'
-                ORDER BY created_at ASC, id ASC
-                LIMIT ?
-                """,
-                (clamped_limit,),
-            ).fetchall()
+            if review_statuses:
+                placeholders = ", ".join("?" for _ in review_statuses)
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM submissions
+                    WHERE game_placement_status = 'queued'
+                      AND review_status IN ({placeholders})
+                    ORDER BY created_at ASC, id ASC
+                    LIMIT ?
+                    """,
+                    (*review_statuses, clamped_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM submissions
+                    WHERE game_placement_status = 'queued'
+                    ORDER BY created_at ASC, id ASC
+                    LIMIT ?
+                    """,
+                    (clamped_limit,),
+                ).fetchall()
             return [dict(r) for r in rows]
 
-    def claim_submission_for_placement(self, submission_id: int) -> bool:
+    def claim_submission_for_placement(
+        self,
+        submission_id: int,
+        *,
+        require_approved: bool = True,
+    ) -> bool:
         with self.connect() as conn:
-            cur = conn.execute(
-                """
-                UPDATE submissions
-                SET game_placement_status = 'processing',
-                    placement_attempts = placement_attempts + 1,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id = ? AND game_placement_status = 'queued'
-                """,
-                (submission_id,),
-            )
+            if require_approved:
+                cur = conn.execute(
+                    """
+                    UPDATE submissions
+                    SET game_placement_status = 'processing',
+                        placement_attempts = placement_attempts + 1,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                      AND game_placement_status = 'queued'
+                      AND review_status IN ('pending_dev', 'approved')
+                    """,
+                    (submission_id,),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE submissions
+                    SET game_placement_status = 'processing',
+                        placement_attempts = placement_attempts + 1,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ? AND game_placement_status = 'queued'
+                    """,
+                    (submission_id,),
+                )
             return cur.rowcount > 0
 
     def requeue_stale_processing_submissions(

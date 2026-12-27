@@ -2824,6 +2824,18 @@ class SubmissionApproveButton(
                     )
                 return
 
+            transitioned = False
+            task_id = reviewed.get("task_id")
+            if task_id is not None:
+                task_row = db.get_task(int(task_id))
+                if task_row and task_row["status"] != "done":
+                    db.update_task(int(task_id), status="done")
+                    transitioned = True
+
+            if transitioned:
+                await sync_or_post_task_list_message(bot, int(reviewed["channel_id"]))
+                await _send_task_congrats(int(reviewed["channel_id"]), 1)
+
             embed = build_submission_embed(
                 reviewed, drive_status=bot.drive.status()
             )
@@ -2849,26 +2861,14 @@ class SubmissionApproveButton(
 
             dev_target = await _post_dev_review_card(bot, reviewed)
 
-            task_label = (
-                f"`[#{reviewed['task_id']}]` **{reviewed['task_title']}**"
-                if reviewed.get("task_id") is not None
-                else f"**{reviewed['task_title']}**"
-            )
-            thread_msg = (
-                f"🎨 <@{reviewed['submitter_id']}>, your submission **`#{self.submission_id}`** "
-                f"for {task_label} was **art-approved** by {interaction.user.mention} "
-                f"and sent to **Dev Review**!"
-            )
-            await _notify_submitter(
-                bot, reviewed, thread_message=thread_msg, dm_message=None
-            )
+            done_suffix = " The task has been marked **Done** (🟩)." if transitioned else ""
             dev_info = (
                 f" Sent to Dev Review ({dev_target})."
                 if dev_target
                 else " ⚠️ No dev notification channel or reachable dev admins configured yet."
             )
             await interaction.followup.send(
-                f"✅ Art approved for submission **`#{self.submission_id}`**.{dev_info}",
+                f"✅ Art approved for submission **`#{self.submission_id}`**.{done_suffix}{dev_info}",
                 ephemeral=True,
             )
         except Exception:

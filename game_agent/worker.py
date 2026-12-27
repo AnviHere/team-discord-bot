@@ -308,12 +308,28 @@ class BotAPIClient:
     def upload_proof(
         self,
         submission_id: int,
-        proof_path: Path,
+        proof_path: Optional[Path],
         *,
         inferred_target_path: str,
         confidence: float,
         notes: str = "",
     ) -> dict[str, Any]:
+        if proof_path is None:
+            body_obj: dict[str, Any] = {
+                "inferred_target_path": inferred_target_path,
+                "confidence": round(confidence, 4),
+            }
+            if notes:
+                body_obj["notes"] = notes
+            payload = json.dumps(body_obj).encode("utf-8")
+            _, body = self._request(
+                "POST",
+                f"/api/submissions/{int(submission_id)}/proof",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+            )
+            return json.loads(body.decode("utf-8"))
+
         proof_bytes = proof_path.read_bytes()
         mime_type = mimetypes.guess_type(proof_path.name)[0] or "image/png"
         fields = {
@@ -637,36 +653,49 @@ class GameAgentWorker:
                 backup_path,
             )
 
-            # 4. Run screenshot hook and upload proof screenshot
-            with tempfile.TemporaryDirectory(prefix=f"game_agent_sub_{submission_id}_") as tmp_dir:
-                proof_output = Path(tmp_dir) / f"proof_sub_{submission_id}.png"
-                self._run_screenshot_hook(
-                    submission_id=submission_id,
-                    task_title=task_title,
-                    target_path=target_path,
-                    relative_target_path=relative_target_path,
-                    output_path=proof_output,
+            # 4. Optionally run screenshot hook and report placed (with or without proof)
+            notes_parts = [f"method={infer_result.method}"]
+            if infer_result.matched_rule:
+                notes_parts.append(f"rule={infer_result.matched_rule}")
+            if backup_path is not None:
+                notes_parts.append(f"backup={backup_path.name}")
+
+            if self.config.screenshot_cmd:
+                with tempfile.TemporaryDirectory(prefix=f"game_agent_sub_{submission_id}_") as tmp_dir:
+                    proof_output = Path(tmp_dir) / f"proof_sub_{submission_id}.png"
+                    self._run_screenshot_hook(
+                        submission_id=submission_id,
+                        task_title=task_title,
+                        target_path=target_path,
+                        relative_target_path=relative_target_path,
+                        output_path=proof_output,
+                    )
+                    self.client.upload_proof(
+                        submission_id,
+                        proof_output,
+                        inferred_target_path=relative_target_path,
+                        confidence=infer_result.confidence,
+                        notes=", ".join(notes_parts),
+                    )
+                logger.info(
+                    "Uploaded proof screenshot for submission %d (%s).",
+                    submission_id,
+                    relative_target_path,
                 )
-
-                notes_parts = [f"method={infer_result.method}"]
-                if infer_result.matched_rule:
-                    notes_parts.append(f"rule={infer_result.matched_rule}")
-                if backup_path is not None:
-                    notes_parts.append(f"backup={backup_path.name}")
-
+            else:
+                notes_parts.append("proof=skipped")
                 self.client.upload_proof(
                     submission_id,
-                    proof_output,
+                    None,
                     inferred_target_path=relative_target_path,
                     confidence=infer_result.confidence,
                     notes=", ".join(notes_parts),
                 )
-
-            logger.info(
-                "Uploaded proof screenshot for submission %d (%s).",
-                submission_id,
-                relative_target_path,
-            )
+                logger.info(
+                    "Reported placement for submission %d (%s) without proof screenshot.",
+                    submission_id,
+                    relative_target_path,
+                )
             return True
 
         except PathSafetyError as exc:

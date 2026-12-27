@@ -225,6 +225,12 @@ class SubmissionDatabaseTests(unittest.TestCase):
     def test_atomic_claim_submission_for_placement(self) -> None:
         sub_id = self._create_sample_submission()
 
+        # Unapproved (pending_review) submissions are excluded from dev placement queue
+        self.assertEqual(self.db.list_pending_placement_submissions(), [])
+        self.assertFalse(self.db.claim_submission_for_placement(sub_id))
+
+        # After Art Admin approves (pending_dev), it becomes claimable
+        self.db.review_submission(sub_id, status="pending_dev", admin_id=999)
         self.assertEqual([r["id"] for r in self.db.list_pending_placement_submissions()], [sub_id])
         self.assertTrue(self.db.claim_submission_for_placement(sub_id))
         self.assertFalse(self.db.claim_submission_for_placement(sub_id))
@@ -237,6 +243,8 @@ class SubmissionDatabaseTests(unittest.TestCase):
     def test_requeue_stale_processing_submissions(self) -> None:
         stale_id = self._create_sample_submission(filename="stale.png")
         fresh_id = self._create_sample_submission(filename="fresh.png")
+        self.db.review_submission(stale_id, status="pending_dev", admin_id=999)
+        self.db.review_submission(fresh_id, status="pending_dev", admin_id=999)
 
         self.assertTrue(self.db.claim_submission_for_placement(stale_id))
         self.assertTrue(self.db.claim_submission_for_placement(fresh_id))
@@ -254,6 +262,7 @@ class SubmissionDatabaseTests(unittest.TestCase):
 
     def test_mark_submission_placed(self) -> None:
         sub_id = self._create_sample_submission()
+        self.db.review_submission(sub_id, status="pending_dev", admin_id=999)
         self.assertTrue(self.db.claim_submission_for_placement(sub_id))
         self.db.mark_submission_placement_failed(sub_id, "temporary glitch", retryable=True)
         self.assertTrue(self.db.claim_submission_for_placement(sub_id))
@@ -278,6 +287,7 @@ class SubmissionDatabaseTests(unittest.TestCase):
 
     def test_mark_submission_placement_failed_retries_then_fails(self) -> None:
         sub_id = self._create_sample_submission()
+        self.db.review_submission(sub_id, status="pending_dev", admin_id=999)
 
         # Attempt 1 -> retryable -> queued
         self.assertTrue(self.db.claim_submission_for_placement(sub_id))
@@ -307,6 +317,7 @@ class SubmissionDatabaseTests(unittest.TestCase):
 
         # Non-retryable fails immediately on attempt 1.
         perm_id = self._create_sample_submission(filename="perm.png")
+        self.db.review_submission(perm_id, status="pending_dev", admin_id=999)
         self.assertTrue(self.db.claim_submission_for_placement(perm_id))
         perm_status = self.db.mark_submission_placement_failed(
             perm_id, "unsupported asset", retryable=False, max_attempts=3
@@ -862,6 +873,7 @@ class AgentAPIServerTests(unittest.IsolatedAsyncioTestCase):
         filename: str = "hero_idle.png",
         data: bytes = VALID_PNG,
         with_drive_folder: bool = True,
+        art_approved: bool = True,
     ) -> tuple[int, Path]:
         staged_path = Path(self.tmp.name) / f"staged_{filename}"
         staged_path.write_bytes(data)
@@ -887,6 +899,8 @@ class AgentAPIServerTests(unittest.IsolatedAsyncioTestCase):
             drive_folder_id=folder_id,
             drive_folder_url=folder_url,
         )
+        if art_approved:
+            self.db.review_submission(sub_id, status="pending_dev", admin_id=999)
         return sub_id, staged_path
 
     async def test_auth_rejects_missing_and_invalid_bearer_tokens(self) -> None:
@@ -1042,6 +1056,47 @@ class AgentAPIServerTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(self.updated_ids, [retry_id, perm_id])
+
+    async def test_unapproved_submission_excluded_from_pending_and_claim(self) -> None:
+        sub_id, _ = await self._seed_submission(
+            filename="unapproved.png", art_approved=False
+        )
+        pending_resp = await self.client.get(
+            "/api/submissions/pending", headers=self.auth_headers
+        )
+        self.assertEqual(pending_resp.status, 200)
+        self.assertEqual((await pending_resp.json())["submissions"], [])
+
+        claim_resp = await self.client.post(
+            f"/api/submissions/{sub_id}/claim", headers=self.auth_headers
+        )
+        self.assertEqual(claim_resp.status, 409)
+
+    async def test_proof_accepts_json_without_screenshot(self) -> None:
+        sub_id, _ = await self._seed_submission(filename="no_proof.png")
+        self.assertEqual(
+            (await self.client.post(f"/api/submissions/{sub_id}/claim", headers=self.auth_headers)).status,
+            200,
+        )
+        resp = await self.client.post(
+            f"/api/submissions/{sub_id}/proof",
+            headers=self.auth_headers,
+            json={
+                "inferred_target_path": "assets/ui/button.png",
+                "confidence": 0.88,
+                "notes": "method=fuzzy, proof=skipped",
+            },
+        )
+        self.assertEqual(resp.status, 200)
+        body = await resp.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["game_placement_status"], "placed")
+        self.assertIsNone(body["proof_drive_file_id"])
+        self.assertIsNone(body["proof_drive_url"])
+        row = self.db.get_submission(sub_id)
+        self.assertEqual(row["game_placement_status"], "placed")
+        self.assertEqual(row["inferred_target_path"], "assets/ui/button.png")
+        self.assertEqual(self.updated_ids, [sub_id])
 
 
 if __name__ == "__main__":

@@ -456,20 +456,6 @@ class AgentAPIServer:
                 status=409,
             )
 
-        if not request.content_type.startswith("multipart/"):
-            return web.json_response(
-                {"error": "Expected multipart/form-data request"},
-                status=400,
-            )
-
-        try:
-            reader = await request.multipart()
-        except Exception as exc:
-            return web.json_response(
-                {"error": f"Invalid multipart payload: {exc}"},
-                status=400,
-            )
-
         file_bytes: Optional[bytes] = None
         file_filename = "proof.png"
         file_content_type: Optional[str] = None
@@ -477,92 +463,131 @@ class AgentAPIServer:
         confidence: Optional[float] = None
         notes: Optional[str] = None
 
-        while True:
-            part = await reader.next()
-            if part is None:
-                break
-            name = part.name
-            if name == "file":
-                file_filename = part.filename or "proof.png"
-                file_content_type = part.headers.get("Content-Type")
-                buf = bytearray()
-                while True:
-                    chunk = await part.read_chunk(size=_FILE_STREAM_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    buf.extend(chunk)
-                    if len(buf) > self.max_proof_bytes:
-                        return web.json_response(
-                            {
-                                "error": (
-                                    f"Proof file exceeds max size of "
-                                    f"{self.max_proof_bytes} bytes"
-                                )
-                            },
-                            status=413,
-                        )
-                file_bytes = bytes(buf)
-            elif name == "inferred_target_path":
-                text = (await part.text()).strip()
+        if request.content_type.startswith("application/json"):
+            try:
+                body = await request.json()
+            except Exception as exc:
+                return web.json_response(
+                    {"error": f"Invalid JSON payload: {exc}"},
+                    status=400,
+                )
+            if not isinstance(body, dict):
+                return web.json_response(
+                    {"error": "JSON body must be an object"},
+                    status=400,
+                )
+            raw_path = body.get("inferred_target_path")
+            if raw_path is not None:
+                text = str(raw_path).strip()
                 inferred_target_path = text[:1024] if text else None
-            elif name == "confidence":
-                raw_conf = (await part.text()).strip()
-                if raw_conf:
-                    try:
-                        confidence = float(raw_conf)
-                    except ValueError:
-                        return web.json_response(
-                            {"error": "confidence must be a numeric value"},
-                            status=400,
-                        )
-            elif name == "notes":
-                text = (await part.text()).strip()
+            raw_conf = body.get("confidence")
+            if raw_conf is not None and raw_conf != "":
+                try:
+                    confidence = float(raw_conf)
+                except (TypeError, ValueError):
+                    return web.json_response(
+                        {"error": "confidence must be a numeric value"},
+                        status=400,
+                    )
+            raw_notes = body.get("notes")
+            if raw_notes is not None:
+                text = str(raw_notes).strip()
                 notes = text[:2000] if text else None
-            else:
-                # Drain any unknown multipart fields cleanly.
-                await part.read()
+        elif request.content_type.startswith("multipart/"):
+            try:
+                reader = await request.multipart()
+            except Exception as exc:
+                return web.json_response(
+                    {"error": f"Invalid multipart payload: {exc}"},
+                    status=400,
+                )
 
-        if not file_bytes:
+            while True:
+                part = await reader.next()
+                if part is None:
+                    break
+                name = part.name
+                if name == "file":
+                    file_filename = part.filename or "proof.png"
+                    file_content_type = part.headers.get("Content-Type")
+                    buf = bytearray()
+                    while True:
+                        chunk = await part.read_chunk(size=_FILE_STREAM_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                        if len(buf) > self.max_proof_bytes:
+                            return web.json_response(
+                                {
+                                    "error": (
+                                        f"Proof file exceeds max size of "
+                                        f"{self.max_proof_bytes} bytes"
+                                    )
+                                },
+                                status=413,
+                            )
+                    file_bytes = bytes(buf)
+                elif name == "inferred_target_path":
+                    text = (await part.text()).strip()
+                    inferred_target_path = text[:1024] if text else None
+                elif name == "confidence":
+                    raw_conf = (await part.text()).strip()
+                    if raw_conf:
+                        try:
+                            confidence = float(raw_conf)
+                        except ValueError:
+                            return web.json_response(
+                                {"error": "confidence must be a numeric value"},
+                                status=400,
+                            )
+                elif name == "notes":
+                    text = (await part.text()).strip()
+                    notes = text[:2000] if text else None
+                else:
+                    # Drain any unknown multipart fields cleanly.
+                    await part.read()
+        else:
             return web.json_response(
-                {"error": "Missing required multipart field 'file'"},
+                {"error": "Expected multipart/form-data or application/json request"},
                 status=400,
             )
-
-        try:
-            safe_filename, canonical_mime = self._validate_proof_image(
-                file_filename,
-                file_bytes,
-                file_content_type,
-            )
-        except Exception as exc:
-            if _is_validation_error(exc):
-                return web.json_response({"error": str(exc)}, status=400)
-            raise
 
         proof_drive_file_id: Optional[str] = None
         proof_drive_url: Optional[str] = None
         drive_folder_id = sub_dict.get("drive_folder_id")
         drive_enabled, _ = self._drive_status()
 
-        if drive_folder_id and drive_enabled:
+        if file_bytes:
             try:
-                upload_ref = await self.drive.upload_proof_screenshot(
-                    str(drive_folder_id),
-                    safe_filename,
+                safe_filename, canonical_mime = self._validate_proof_image(
+                    file_filename,
                     file_bytes,
-                    content_type=canonical_mime,
+                    file_content_type,
                 )
-                proof_drive_file_id = getattr(upload_ref, "file_id", None)
-                proof_drive_url = getattr(upload_ref, "web_view_link", None)
             except Exception as exc:
-                logger.exception(
-                    "Drive proof upload failed for submission %d",
-                    submission_id,
-                )
-                return web.json_response(
-                    {"error": f"Failed to upload proof screenshot to Drive: {exc}"},
-                    status=502,
-                )
+                if _is_validation_error(exc):
+                    return web.json_response({"error": str(exc)}, status=400)
+                raise
+
+            if drive_folder_id and drive_enabled:
+                try:
+                    upload_ref = await self.drive.upload_proof_screenshot(
+                        str(drive_folder_id),
+                        safe_filename,
+                        file_bytes,
+                        content_type=canonical_mime,
+                    )
+                    proof_drive_file_id = getattr(upload_ref, "file_id", None)
+                    proof_drive_url = getattr(upload_ref, "web_view_link", None)
+                except Exception as exc:
+                    logger.exception(
+                        "Drive proof upload failed for submission %d",
+                        submission_id,
+                    )
+                    return web.json_response(
+                        {"error": f"Failed to upload proof screenshot to Drive: {exc}"},
+                        status=502,
+                    )
 
         self.db.mark_submission_placed(
             submission_id,
