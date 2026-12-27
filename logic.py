@@ -3,6 +3,8 @@ from __future__ import annotations
 import calendar
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
+from difflib import SequenceMatcher
+import os
 import re
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -384,3 +386,84 @@ def parse_user_task_message(content: str) -> list[ParsedTaskLine]:
                     )
                 )
     return parsed
+
+
+def _normalize_tokens(text: str) -> list[str]:
+    """Extract lowercase alphanumeric tokens from text."""
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def match_batch_attachments(
+    selected_tasks: list[dict],
+    attachments: list[object],
+) -> tuple[list[tuple[dict, object]], str, str | None]:
+    """Match uploaded attachments to selected tasks for batch submission.
+
+    Returns ``(pairs, mode, error)`` where ``mode`` is one of ``"shared"``,
+    ``"one_to_one"``, or ``"error"``.
+    """
+    if not selected_tasks:
+        return ([], "error", "No tasks were selected.")
+    if not attachments:
+        return ([], "error", "No files were attached.")
+
+    if len(attachments) == 1:
+        return ([(task, attachments[0]) for task in selected_tasks], "shared", None)
+
+    if len(attachments) == len(selected_tasks):
+        task_tokens_list = [_normalize_tokens(str(t.get("title", ""))) for t in selected_tasks]
+        att_tokens_list = [
+            _normalize_tokens(os.path.splitext(os.path.basename(str(getattr(a, "filename", ""))))[0])
+            for a in attachments
+        ]
+
+        candidates: list[tuple[int, float, int, int]] = []
+        for t_idx, t_tokens in enumerate(task_tokens_list):
+            t_set = set(t_tokens)
+            t_norm = " ".join(t_tokens)
+            for a_idx, a_tokens in enumerate(att_tokens_list):
+                a_set = set(a_tokens)
+                a_norm = " ".join(a_tokens)
+                overlap = len(t_set & a_set)
+                ratio = SequenceMatcher(None, t_norm, a_norm).ratio() if (t_norm or a_norm) else 0.0
+                candidates.append((overlap, ratio, t_idx, a_idx))
+
+        candidates.sort(key=lambda item: (-item[0], -item[1], item[2], item[3]))
+
+        assigned: dict[int, int] = {}
+        used_tasks: set[int] = set()
+        used_atts: set[int] = set()
+        for overlap, _ratio, t_idx, a_idx in candidates:
+            if overlap <= 0:
+                continue
+            if t_idx in used_tasks or a_idx in used_atts:
+                continue
+            assigned[t_idx] = a_idx
+            used_tasks.add(t_idx)
+            used_atts.add(a_idx)
+            if len(assigned) == len(selected_tasks):
+                break
+
+        if len(assigned) == len(selected_tasks):
+            pairs = [
+                (selected_tasks[t_idx], attachments[assigned[t_idx]])
+                for t_idx in range(len(selected_tasks))
+            ]
+            return (pairs, "one_to_one", None)
+
+        return (list(zip(selected_tasks, attachments)), "one_to_one", None)
+
+    task_count = len(selected_tasks)
+    att_count = len(attachments)
+    msg = (
+        f"Attachment count mismatch: you selected **{task_count}** task(s) "
+        f"but attached **{att_count}** file(s). "
+        f"Attach **1 shared image** to apply to all selected tasks, or "
+        f"**{task_count}** files (1 per task)."
+    )
+    if task_count > 10:
+        msg += (
+            " Discord allows up to 10 files per message — for more than 10 tasks, "
+            "attach 1 shared image or select up to 10 tasks per message."
+        )
+    return ([], "error", msg)

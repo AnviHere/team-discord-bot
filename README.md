@@ -32,7 +32,7 @@ Designed for teams where **each member has their own thread**:
   - **🗑️ Clear** button — Clear all tasks in the thread (with confirmation).
   - `/task link_message <message_id>` — Link a user-edited message to sync tasks automatically.
 - **Team Member Commands & Buttons:**
-  - **📤 Submit** button (on the task list message) — Select an open task, then reply in the thread mentioning the bot with your image attached within 180 seconds (or use `/task submit`).
+  - **📤 Submit** button (on the task list message) — Select **one or more** open tasks (batch submit), then reply once in the thread mentioning the bot within 180 seconds with either **all N images attached** (up to 10 files per Discord message; filenames matching task titles auto-pair, otherwise selection order is used) or **1 shared image** applied to all selected tasks (or use `/task submit` for single tasks).
   - `/task submit task:<open task> image:<file> [notes:<text>]` — Directly submit an image (**PNG, JPEG, WebP, GIF, or SVG**) for an open task with autocomplete.
   - `/task bump` — Repost the task list so it appears as the **latest message** in the thread.
   - `/task sync` — Refresh square colors and any linked message.
@@ -62,7 +62,7 @@ Designed for teams where **each member has their own thread**:
 - **Persistent Admin Review Cards:**
   - Each submission posts an embed with persistent **✅ Approve** and **🔄 Request Revision** buttons (`discord.ui.DynamicItem`, survives bot restarts).
   - **Approve**: marks the submission `approved`, transitions the task to `done` (`🟩`), refreshes the task list, sends any configured `/congratulate` message, disables the review buttons, and notifies the submitter.
-  - **Request Revision**: opens a feedback modal, marks the submission `revision_requested`, updates the embed with the feedback note, and notifies the submitter in the thread (+ DM).
+  - **Request Revision**: opens a feedback modal, marks the submission `revision_requested`, updates the embed with the feedback note, and notifies the submitter in the thread (+ DM) with a gold embed showing the feedback, links, and the submitted artwork.
 
 ### 4. Optional Local Game Placement Agent API
 When `AGENT_API_PORT` and `AGENT_API_TOKEN` are set, the bot mounts an authenticated HTTP API (`agent_api.py`) on `AGENT_API_HOST:AGENT_API_PORT` (default `127.0.0.1`). A local PC agent (see [`game_agent/README.md`](game_agent/README.md)) can poll queued submissions, download staged images, place them into a local game project, upload a proof screenshot to the submission's Drive folder, and automatically refresh the Discord admin notification embed with placement status and proof link.

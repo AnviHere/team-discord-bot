@@ -26,6 +26,7 @@ from drive_service import (
     EXTENSION_TO_MIME,
 )
 from logic import (
+    DISCORD_MAX_MESSAGE_LENGTH,
     MANILA_TZ,
     TASKS_PER_PAGE,
     advance_recurring_datetime,
@@ -34,6 +35,7 @@ from logic import (
     format_role_mentions,
     from_utc_iso_to_manila,
     get_total_pages,
+    match_batch_attachments,
     now_manila,
     parse_batch_task_lines,
     parse_deadline_date,
@@ -311,15 +313,22 @@ async def process_task_submission(
     submitter: discord.abc.User,
     attachment: discord.Attachment,
     notes: Optional[str] = None,
+    file_bytes: Optional[bytes] = None,
 ) -> dict[str, Any]:
     """Validate, stage, persist, upload to Drive, and notify admins for a task submission."""
     max_bytes = getattr(client.drive, "max_bytes", 25 * 1024 * 1024)
-    if getattr(attachment, "size", 0) and attachment.size > max_bytes:
-        raise DriveValidationError(
-            f"Image size ({_format_bytes(attachment.size)}) exceeds maximum allowed ({_format_bytes(max_bytes)})."
-        )
-
-    data = await attachment.read()
+    if file_bytes is None:
+        if getattr(attachment, "size", 0) and attachment.size > max_bytes:
+            raise DriveValidationError(
+                f"Image size ({_format_bytes(attachment.size)}) exceeds maximum allowed ({_format_bytes(max_bytes)})."
+            )
+        data = await attachment.read()
+    else:
+        if len(file_bytes) > max_bytes:
+            raise DriveValidationError(
+                f"Image size ({_format_bytes(len(file_bytes))}) exceeds maximum allowed ({_format_bytes(max_bytes)})."
+            )
+        data = file_bytes
     raw_ct = getattr(attachment, "content_type", None)
     effective_ct = (
         raw_ct
@@ -1950,17 +1959,193 @@ def _format_submission_confirmation(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _truncate_discord_message(
+    text: str, limit: int = DISCORD_MAX_MESSAGE_LENGTH
+) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= 1:
+        return text[:limit]
+    return text[: limit - 1] + "…"
+
+
+def _format_batch_submission_summary(
+    *,
+    total_selected: int,
+    mode: str,
+    succeeded: list[dict[str, Any]],
+    skipped: list[str],
+    failed: list[str],
+) -> str:
+    if total_selected == 1 and len(succeeded) == 1 and not skipped and not failed:
+        return _truncate_discord_message(_format_submission_confirmation(succeeded[0]))
+
+    mode_label = "shared image" if mode == "shared" else "one-to-one"
+    lines: list[str] = [
+        f"📤 Submitted **{len(succeeded)}/{total_selected}** task(s) ({mode_label})."
+    ]
+
+    notified_targets: set[str] = set()
+    missing_admin_warning = False
+    for res in succeeded:
+        sub = res["submission"]
+        drive_error = res.get("drive_error")
+        notified_target = res.get("notified_target")
+        if notified_target:
+            notified_targets.add(str(notified_target))
+        else:
+            missing_admin_warning = True
+
+        task_label = (
+            f"`[#{sub['task_id']}]` **{sub['task_title']}**"
+            if sub.get("task_id") is not None
+            else f"**{sub['task_title']}**"
+        )
+        item_parts = [f"• **`#{sub['id']}`** {task_label} (`{sub['filename']}`)"]
+        folder_url = sub.get("drive_folder_url")
+        if folder_url:
+            item_parts.append(f"— 📁 {_format_link_or_code('Drive', str(folder_url))}")
+        elif drive_error:
+            item_parts.append(f"— ⚠️ Drive error: `{str(drive_error)[:120]}`")
+        lines.append(" ".join(item_parts))
+
+    if skipped:
+        lines.append(f"⏭️ **Skipped ({len(skipped)}):**")
+        for note in skipped:
+            lines.append(f"• {note}")
+
+    if failed:
+        lines.append(f"❌ **Failed ({len(failed)}):**")
+        for note in failed:
+            lines.append(f"• {note}")
+
+    if succeeded:
+        lines.append("⏳ Status: **Pending Admin Review**")
+        if notified_targets:
+            lines.append(f"🔔 Admins notified in {', '.join(sorted(notified_targets))}.")
+        elif missing_admin_warning:
+            lines.append(
+                "ℹ️ No admin review channel or admins are configured yet (ask an admin to run `/admin channel` or `/admin add`)."
+            )
+
+    return _truncate_discord_message("\n".join(lines))
+
+
+def _resolve_submission_artwork_file(
+    submission: dict[str, Any],
+) -> tuple[Optional[Path], Optional[str], bool]:
+    """Return (local_file_path, safe_filename, is_embeddable_image) for a submission."""
+    raw_local = submission.get("local_path")
+    if not raw_local:
+        return None, None, False
+    local_path = Path(str(raw_local))
+    if not local_path.is_file():
+        return None, None, False
+    raw_name = str(submission.get("filename") or local_path.name or "artwork.png")
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(raw_name).name) or "artwork.png"
+    content_type = str(submission.get("content_type") or "").split(";", 1)[0].strip().lower()
+    is_svg = content_type == "image/svg+xml" or safe_name.lower().endswith(".svg")
+    return local_path, safe_name, not is_svg
+
+
+def build_revision_notification_embed(
+    submission: dict[str, Any],
+    *,
+    reviewer_mention: str,
+    note: str,
+    include_channel_context: bool = False,
+) -> tuple[discord.Embed, Optional[Path], Optional[str]]:
+    """Build a gold/amber revision-requested embed showing the artwork that needs revision."""
+    sub_id = submission["id"]
+    task_id = submission.get("task_id")
+    task_title = str(submission.get("task_title") or "Untitled task")
+    task_label = (
+        f"`[#{task_id}]` **{task_title}**" if task_id is not None else f"**{task_title}**"
+    )
+    where = f" in <#{submission['channel_id']}>" if include_channel_context else ""
+
+    embed = discord.Embed(
+        title=f"🔄 Revision Requested — Submission #{sub_id}"[:256],
+        description=f"Your submission for {task_label}{where} needs revision (reviewed by {reviewer_mention})."[:4096],
+        color=discord.Color.gold(),
+    )
+    embed.add_field(
+        name="Revision Feedback",
+        value=note[:1024],
+        inline=False,
+    )
+    embed.add_field(
+        name="Submitted File",
+        value=f"`{submission.get('filename', 'image')}` ({_format_bytes(submission.get('file_size'))})"[:1024],
+        inline=True,
+    )
+    embed.add_field(
+        name="Reviewer",
+        value=reviewer_mention[:1024],
+        inline=True,
+    )
+
+    link_lines: list[str] = []
+    if submission.get("drive_file_url"):
+        link_lines.append(
+            f"🖼️ {_format_link_or_code('Submitted File', str(submission['drive_file_url']))}"
+        )
+    if submission.get("drive_folder_url"):
+        link_lines.append(
+            f"📁 {_format_link_or_code('Drive Folder', str(submission['drive_folder_url']))}"
+        )
+    if submission.get("original_url"):
+        link_lines.append(
+            f"🔗 {_format_link_or_code('Discord Attachment', str(submission['original_url']))}"
+        )
+    if link_lines:
+        embed.add_field(
+            name="Files & Links",
+            value="\n".join(link_lines)[:1024],
+            inline=False,
+        )
+
+    local_path, safe_name, is_embeddable = _resolve_submission_artwork_file(submission)
+    original_url = submission.get("original_url")
+    content_type = str(submission.get("content_type") or "").split(";", 1)[0].strip().lower()
+    is_svg = content_type == "image/svg+xml" or (
+        isinstance(safe_name, str) and safe_name.lower().endswith(".svg")
+    )
+
+    if local_path is not None and safe_name is not None and is_embeddable:
+        embed.set_image(url=f"attachment://{safe_name}")
+    elif (
+        isinstance(original_url, str)
+        and original_url.startswith(("http://", "https://"))
+        and not is_svg
+    ):
+        embed.set_image(url=original_url)
+
+    embed.set_footer(
+        text="Use the Submit button or /task submit when ready to resubmit."
+    )
+    return embed, local_path, safe_name
+
+
 async def _notify_submitter(
     client: TeamBot,
     submission: dict[str, Any],
     *,
     thread_message: str,
     dm_message: str,
+    embed: Optional[discord.Embed] = None,
+    file_path: Optional[Path] = None,
+    file_name: Optional[str] = None,
 ) -> None:
     channel = await fetch_messageable(client, int(submission["channel_id"]))
     if channel is not None:
         try:
-            await channel.send(thread_message[:2000])
+            send_kwargs: dict[str, Any] = {}
+            if embed is not None:
+                send_kwargs["embed"] = embed
+            if file_path is not None and file_name is not None:
+                send_kwargs["file"] = discord.File(str(file_path), filename=file_name)
+            await channel.send(thread_message[:2000], **send_kwargs)
         except discord.DiscordException as exc:
             logger.warning(
                 "Failed to notify submitter in thread %s for submission #%s: %s",
@@ -1974,7 +2159,12 @@ async def _notify_submitter(
             user = client.get_user(int(submitter_id)) or await client.fetch_user(
                 int(submitter_id)
             )
-            await user.send(dm_message[:2000])
+            dm_kwargs: dict[str, Any] = {}
+            if embed is not None:
+                dm_kwargs["embed"] = embed
+            if file_path is not None and file_name is not None:
+                dm_kwargs["file"] = discord.File(str(file_path), filename=file_name)
+            await user.send(dm_message[:2000], **dm_kwargs)
         except discord.DiscordException as exc:
             logger.debug(
                 "Could not DM submitter %s for submission #%s: %s",
@@ -2002,46 +2192,75 @@ class SubmitTaskSelect(discord.ui.Select):
             )
             for t in open_tasks[:25]
         ]
-        placeholder = "Select an open task to submit work for..."
+        placeholder = "Select task(s) to submit..."
         if len(open_tasks) > 25:
-            placeholder = f"Showing first 25 of {len(open_tasks)} open tasks..."
+            placeholder = f"Showing first 25 of {len(open_tasks)} open tasks (select 1+)..."
         super().__init__(
             placeholder=placeholder,
             min_values=1,
-            max_values=1,
+            max_values=min(25, len(options)),
             options=options,
         )
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        task_id = int(self.values[0])
         task_list = db.get_task_list_by_channel(self.channel_id)
-        task_row = db.get_task(task_id)
-        if (
-            not task_list
-            or not task_row
-            or task_row["task_list_id"] != task_list["id"]
-        ):
+        if not task_list:
             await interaction.response.edit_message(
-                content="⚠️ That task is no longer available in this thread.",
+                content="⚠️ No active task list was found in this thread.",
                 view=None,
             )
             return
-        if task_row["status"] == "done":
+
+        selected_tasks: list[dict[str, Any]] = []
+        skipped_notes: list[str] = []
+        for raw_val in self.values:
+            task_id = int(raw_val)
+            task_row = db.get_task(task_id)
+            if not task_row or task_row["task_list_id"] != task_list["id"]:
+                skipped_notes.append(f"`[#{task_id}]` (no longer available)")
+                continue
+            if task_row["status"] == "done":
+                skipped_notes.append(f"`[#{task_id}]` (already done)")
+                continue
+            selected_tasks.append(task_row)
+
+        if not selected_tasks:
             await interaction.response.edit_message(
-                content=f"Task `[#{task_id}]` is already marked as done.",
+                content="⚠️ None of the selected tasks are currently open in this thread.",
                 view=None,
             )
             return
 
         bot_mention = bot.user.mention if bot.user else "@bot"
         max_size_label = _format_bytes(getattr(bot.drive, "max_bytes", 25 * 1024 * 1024))
-        prompt = (
-            f"📤 Submitting for **`[#{task_row['id']}]` {task_row['title']}**\n"
-            f"Upload your image (**PNG, JPEG, WebP, GIF, or SVG**, up to **{max_size_label}**) using either option:\n"
-            f"1. **Reply in this thread mentioning {bot_mention}** with your image attached within **180 seconds** "
-            f"(any extra text is saved as notes).\n"
-            f"2. Or run **`/task submit`** directly with your image attached."
-        )
+        count = len(selected_tasks)
+        if count == 1:
+            t = selected_tasks[0]
+            prompt_lines = [
+                f"📤 Submitting for **`[#{t['id']}]` {t['title']}**",
+                f"Upload **1 image** (**PNG, JPEG, WebP, GIF, or SVG**, up to **{max_size_label}**) using either option:",
+                f"1. **Reply in this thread mentioning {bot_mention}** with your image attached within **180 seconds** "
+                f"(any extra text is saved as notes).",
+                "2. Or run **`/task submit`** directly with your image attached.",
+            ]
+        else:
+            task_preview = [
+                f"• `[#{t['id']}]` {t['title']}" for t in selected_tasks
+            ]
+            prompt_lines = [
+                f"📤 Batch submitting for **{count} tasks** (**PNG, JPEG, WebP, GIF, or SVG**, up to **{max_size_label}** each):",
+                *task_preview,
+                "",
+                f"Reply **once** in this thread mentioning {bot_mention} within **180 seconds** with either:",
+                f"• **All {count} images attached** (up to 10 files per Discord message; matching filenames pair automatically, otherwise selection order is used), **OR**",
+                f"• **1 shared image** to apply to all **{count}** selected tasks.",
+                "Any extra text in your reply is saved as notes. (Or use **`/task submit`** for single tasks.)",
+            ]
+        if skipped_notes:
+            prompt_lines.append(
+                f"\n⏭️ Skipped unavailable task(s): {', '.join(skipped_notes)}"
+            )
+        prompt = _truncate_discord_message("\n".join(prompt_lines))
         await interaction.response.edit_message(content=prompt, view=None)
 
         wait_key = (self.channel_id, interaction.user.id)
@@ -2050,14 +2269,14 @@ class SubmitTaskSelect(discord.ui.Select):
             existing_waiter.cancel()
 
         waiter = asyncio.create_task(
-            self._wait_for_upload(interaction, task_row, wait_key)
+            self._wait_for_upload(interaction, selected_tasks, wait_key)
         )
         _pending_submission_waiters[wait_key] = waiter
 
     async def _wait_for_upload(
         self,
         interaction: discord.Interaction,
-        task_row: dict[str, Any],
+        selected_tasks: list[dict[str, Any]],
         wait_key: tuple[int, int],
     ) -> None:
         def _check(msg: discord.Message) -> bool:
@@ -2074,10 +2293,15 @@ class SubmitTaskSelect(discord.ui.Select):
         except asyncio.CancelledError:
             return
         except asyncio.TimeoutError:
+            if len(selected_tasks) == 1:
+                t = selected_tasks[0]
+                target_desc = f"**`[#{t['id']}]` {t['title']}**"
+            else:
+                target_desc = f"**{len(selected_tasks)} selected tasks**"
             try:
                 await interaction.edit_original_response(
                     content=(
-                        f"⏱️ Timed out waiting for an image upload for **`[#{task_row['id']}]` {task_row['title']}** (180s).\n"
+                        f"⏱️ Timed out waiting for an image upload for {target_desc} (180s).\n"
                         "Click **Submit** again or use `/task submit` whenever you're ready."
                     ),
                     view=None,
@@ -2089,85 +2313,121 @@ class SubmitTaskSelect(discord.ui.Select):
             if _pending_submission_waiters.get(wait_key) is asyncio.current_task():
                 _pending_submission_waiters.pop(wait_key, None)
 
-        task_id = task_row.get("id")
-        latest_task = db.get_task(int(task_id)) if task_id is not None else None
-        if not latest_task:
-            err_msg = (
-                f"⚠️ Task `[#{task_id}]` is no longer available (it may have been deleted). "
-                "Your submission was not saved."
-            )
+        async def _report_abort(err_msg: str) -> None:
+            safe_msg = _truncate_discord_message(err_msg)
             replied = False
             try:
-                await msg.reply(err_msg, mention_author=False)
+                await msg.reply(safe_msg, mention_author=False)
                 replied = True
             except discord.DiscordException:
                 pass
             try:
-                await interaction.edit_original_response(content=err_msg, view=None)
+                await interaction.edit_original_response(content=safe_msg, view=None)
             except discord.DiscordException:
                 if not replied:
-                    await _send_interaction_error(interaction, err_msg)
-            return
-        if latest_task.get("status") == "done":
-            err_msg = (
-                f"⚠️ Task `[#{task_id}]` is already marked as done. "
+                    await _send_interaction_error(interaction, safe_msg)
+
+        open_tasks: list[dict[str, Any]] = []
+        skipped: list[str] = []
+        for task_row in selected_tasks:
+            task_id = task_row.get("id")
+            latest_task = db.get_task(int(task_id)) if task_id is not None else None
+            if not latest_task:
+                skipped.append(f"`[#{task_id}]` {task_row.get('title', 'Task')} (deleted)")
+                continue
+            if latest_task.get("status") == "done":
+                skipped.append(
+                    f"`[#{task_id}]` {latest_task.get('title', 'Task')} (already done)"
+                )
+                continue
+            open_tasks.append(latest_task)
+
+        if not open_tasks:
+            await _report_abort(
+                "⚠️ None of the selected tasks are still open (they may have been deleted or marked done). "
                 "Your submission was not saved."
             )
-            replied = False
-            try:
-                await msg.reply(err_msg, mention_author=False)
-                replied = True
-            except discord.DiscordException:
-                pass
-            try:
-                await interaction.edit_original_response(content=err_msg, view=None)
-            except discord.DiscordException:
-                if not replied:
-                    await _send_interaction_error(interaction, err_msg)
             return
 
-        attachment = _pick_image_attachment(list(msg.attachments))
+        pairs, mode, error = match_batch_attachments(
+            open_tasks, list(msg.attachments)
+        )
+        if error is not None or mode == "error" or not pairs:
+            await _report_abort(
+                f"❌ {error or 'Attached files do not match the selected tasks.'}\n"
+                "Please click **Submit** again and attach matching images (or 1 shared image)."
+            )
+            return
+
         notes = _strip_bot_mention(msg.content, bot.user.id if bot.user else None)
-        try:
-            result = await process_task_submission(
-                client=bot,
-                guild_id=self.guild_id,
-                channel_id=self.channel_id,
-                task_row=latest_task,
-                submitter=msg.author,
-                attachment=attachment,
-                notes=notes,
-            )
-        except DriveValidationError as exc:
-            err_msg = (
-                f"❌ Submission rejected: {exc}\n"
-                "Please upload a valid **PNG, JPEG, WebP, GIF, or SVG** image using **Submit** or `/task submit`."
-            )
+        shared_bytes: Optional[bytes] = None
+        if mode == "shared" and pairs:
+            shared_att = pairs[0][1]
+            max_bytes = getattr(bot.drive, "max_bytes", 25 * 1024 * 1024)
             try:
-                await msg.reply(err_msg, mention_author=False)
-            except discord.DiscordException:
-                await _send_interaction_error(interaction, err_msg)
-            return
-        except Exception:
-            logger.exception(
-                "Error processing thread submission for task #%s in channel %s",
-                task_row.get("id"),
-                self.channel_id,
-            )
-            err_msg = "⚠️ Something went wrong while processing your submission. Please try `/task submit`."
-            try:
-                await msg.reply(err_msg, mention_author=False)
-            except discord.DiscordException:
-                await _send_interaction_error(interaction, err_msg)
-            return
+                if getattr(shared_att, "size", 0) and shared_att.size > max_bytes:
+                    raise DriveValidationError(
+                        f"Image size ({_format_bytes(shared_att.size)}) exceeds maximum allowed ({_format_bytes(max_bytes)})."
+                    )
+                shared_bytes = await shared_att.read()
+            except DriveValidationError as exc:
+                await _report_abort(
+                    f"❌ Submission rejected: {exc}\n"
+                    "Please upload a valid **PNG, JPEG, WebP, GIF, or SVG** image using **Submit** or `/task submit`."
+                )
+                return
+            except Exception:
+                logger.exception(
+                    "Error downloading shared attachment in channel %s",
+                    self.channel_id,
+                )
+                await _report_abort(
+                    "⚠️ Something went wrong while downloading your image. Please try again or use `/task submit`."
+                )
+                return
 
-        confirmation = _format_submission_confirmation(result)
+        succeeded: list[dict[str, Any]] = []
+        failed: list[str] = []
+        for task_row, attachment in pairs:
+            try:
+                result = await process_task_submission(
+                    client=bot,
+                    guild_id=self.guild_id,
+                    channel_id=self.channel_id,
+                    task_row=task_row,
+                    submitter=msg.author,
+                    attachment=attachment,
+                    notes=notes,
+                    file_bytes=shared_bytes if mode == "shared" else None,
+                )
+                succeeded.append(result)
+            except DriveValidationError as exc:
+                failed.append(
+                    f"`[#{task_row.get('id')}]` {task_row.get('title', 'Task')} (`{getattr(attachment, 'filename', 'file')}`): {exc}"
+                )
+            except Exception:
+                logger.exception(
+                    "Error processing thread submission for task #%s in channel %s",
+                    task_row.get("id"),
+                    self.channel_id,
+                )
+                failed.append(
+                    f"`[#{task_row.get('id')}]` {task_row.get('title', 'Task')} (`{getattr(attachment, 'filename', 'file')}`): unexpected error"
+                )
+
+        summary = _format_batch_submission_summary(
+            total_selected=len(selected_tasks),
+            mode=mode,
+            succeeded=succeeded,
+            skipped=skipped,
+            failed=failed,
+        )
         try:
-            await msg.reply(confirmation, mention_author=False)
+            await msg.reply(summary, mention_author=False)
         except discord.DiscordException:
             pass
         try:
-            await interaction.edit_original_response(content=confirmation, view=None)
+            await interaction.edit_original_response(content=summary, view=None)
         except discord.DiscordException:
             pass
 
@@ -2270,22 +2530,24 @@ class RevisionModal(discord.ui.Modal, title="Request Revision"):
             if not edited_stored:
                 await bot.refresh_submission_notification(self.submission_id)
 
-            task_label = (
-                f"`[#{reviewed['task_id']}]` **{reviewed['task_title']}**"
-                if reviewed.get("task_id") is not None
-                else f"**{reviewed['task_title']}**"
+            rev_embed, rev_file_path, rev_file_name = build_revision_notification_embed(
+                reviewed,
+                reviewer_mention=interaction.user.mention,
+                note=note,
             )
-            thread_msg = (
-                f"🔄 <@{reviewed['submitter_id']}>, **revision requested** on submission **`#{self.submission_id}`** "
-                f"for {task_label} by {interaction.user.mention}:\n> {note}\n"
-                "Use the **Submit** button or `/task submit` when ready to resubmit."
-            )
+            thread_msg = f"🔄 <@{reviewed['submitter_id']}>, **revision requested** on submission **`#{self.submission_id}`**:"
             dm_msg = (
                 f"🔄 Revision requested on your submission **`#{self.submission_id}`** "
-                f"for {task_label} in <#{reviewed['channel_id']}>:\n> {note}"
+                f"in <#{reviewed['channel_id']}>:"
             )
             await _notify_submitter(
-                bot, reviewed, thread_message=thread_msg, dm_message=dm_msg
+                bot,
+                reviewed,
+                thread_message=thread_msg,
+                dm_message=dm_msg,
+                embed=rev_embed,
+                file_path=rev_file_path,
+                file_name=rev_file_name,
             )
             await interaction.followup.send(
                 f"🔄 Requested revision on submission **`#{self.submission_id}`** and notified <@{reviewed['submitter_id']}>.",
