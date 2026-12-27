@@ -4,16 +4,27 @@ import asyncio
 import hashlib
 import logging
 import os
+from pathlib import Path
 import re
+import tempfile
+import uuid
 from datetime import time
-from typing import Optional
+from typing import Any, Optional
 
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
+from agent_api import AgentAPIServer
 from db import Database
+from drive_service import (
+    DriveError,
+    DriveService,
+    DriveStatus,
+    DriveValidationError,
+    EXTENSION_TO_MIME,
+)
 from logic import (
     MANILA_TZ,
     TASKS_PER_PAGE,
@@ -42,7 +53,15 @@ logger = logging.getLogger("team-bot")
 
 db = Database()
 
+DEFAULT_STAGING_DIR = Path(__file__).resolve().parent / "submissions_staging"
+ADMIN_ONLY_ERROR = (
+    "🔒 Only server admins or configured task admins can do that. "
+    "Ask an admin to run `/admin add`."
+)
+
 _channel_locks: dict[int, asyncio.Lock] = {}
+_pending_submission_waiters: dict[tuple[int, int], asyncio.Task[Any]] = {}
+_DRIVE_FOLDER_URL_RE = re.compile(r"/folders/([A-Za-z0-9_-]+)")
 
 
 def _get_channel_lock(channel_id: int) -> asyncio.Lock:
@@ -51,6 +70,443 @@ def _get_channel_lock(channel_id: int) -> asyncio.Lock:
         lock = asyncio.Lock()
         _channel_locks[channel_id] = lock
     return lock
+
+
+def _get_submission_staging_dir() -> Path:
+    raw = os.getenv("SUBMISSION_STAGING_DIR", "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return DEFAULT_STAGING_DIR
+
+
+def _write_staged_file_atomic(target_path: Path, data: bytes) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".stage_", suffix=".part", dir=str(target_path.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+async def _stage_submission_file(
+    task_id: Optional[int], safe_filename: str, data: bytes
+) -> Path:
+    staging_dir = _get_submission_staging_dir()
+    task_part = str(task_id) if task_id is not None else "none"
+    unique_name = f"task-{task_part}_{uuid.uuid4().hex[:10]}_{safe_filename}"
+    target_path = (staging_dir / unique_name).resolve()
+    if not target_path.is_relative_to(staging_dir.resolve()):
+        raise DriveValidationError("Staged submission filename escaped staging directory.")
+    await asyncio.to_thread(_write_staged_file_atomic, target_path, data)
+    return target_path
+
+
+def _format_bytes(num_bytes: Optional[int]) -> str:
+    if num_bytes is None:
+        return "unknown size"
+    size = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024.0 or unit == "GB":
+            if unit == "B":
+                return f"{int(size)} B"
+            return f"{size:.1f} {unit}"
+        size /= 1024.0
+    return f"{num_bytes} B"
+
+
+def _parse_drive_folder_id(raw: str) -> Optional[str]:
+    cleaned = (raw or "").strip()
+    if not cleaned or cleaned.lower() in ("none", "clear", "default", "-"):
+        return None
+    match = _DRIVE_FOLDER_URL_RE.search(cleaned)
+    if match:
+        return match.group(1)
+    return cleaned
+
+
+def is_task_admin(interaction: discord.Interaction) -> bool:
+    """Return True if the user has Discord administrator/manage_guild perms or is a DB guild admin."""
+    if not interaction.guild_id or not interaction.user:
+        return False
+    perms = getattr(interaction.user, "guild_permissions", None)
+    if perms is not None and (perms.administrator or perms.manage_guild):
+        return True
+    return db.is_guild_admin(interaction.guild_id, interaction.user.id)
+
+
+def is_submission_admin(interaction: discord.Interaction, guild_id: int) -> bool:
+    """Check admin authorization for a submission's guild (works in guild channels and DM fallbacks)."""
+    if not interaction.user:
+        return False
+    if interaction.guild_id == guild_id and is_task_admin(interaction):
+        return True
+    if db.is_guild_admin(guild_id, interaction.user.id):
+        return True
+    guild = bot.get_guild(guild_id)
+    if guild is not None:
+        member = guild.get_member(interaction.user.id)
+        if member is not None:
+            perms = member.guild_permissions
+            if perms.administrator or perms.manage_guild:
+                return True
+    return False
+
+
+async def _require_task_admin(interaction: discord.Interaction) -> bool:
+    if not interaction.guild_id:
+        await _send_interaction_error(
+            interaction, "This command can only be used inside a server."
+        )
+        return False
+    if not is_task_admin(interaction):
+        await _send_interaction_error(interaction, ADMIN_ONLY_ERROR)
+        return False
+    return True
+
+
+def _format_link_or_code(label: str, url: str) -> str:
+    if url.startswith(("http://", "https://")):
+        return f"[{label}]({url})"
+    return f"{label}: `{url}`"
+
+
+def build_submission_embed(
+    submission: dict[str, Any],
+    *,
+    drive_status: Optional[DriveStatus] = None,
+    drive_error: Optional[str] = None,
+) -> discord.Embed:
+    """Build the Discord admin review embed for a task submission."""
+    review_status = str(submission.get("review_status") or "pending_review")
+    if review_status == "approved":
+        color = discord.Color.green()
+        status_title = f"✅ Submission #{submission['id']} — Approved"
+    elif review_status == "revision_requested":
+        color = discord.Color.gold()
+        status_title = f"🔄 Submission #{submission['id']} — Revision Requested"
+    else:
+        color = discord.Color.blurple()
+        status_title = f"📤 Submission #{submission['id']} — Pending Review"
+
+    embed = discord.Embed(title=status_title[:256], color=color)
+
+    task_id = submission.get("task_id")
+    task_title = str(submission.get("task_title") or "Untitled task")
+    task_value = f"`[#{task_id}]` {task_title}" if task_id is not None else task_title
+    embed.add_field(name="Task", value=task_value[:1024], inline=False)
+
+    embed.add_field(
+        name="Submitter",
+        value=f"<@{submission['submitter_id']}>",
+        inline=True,
+    )
+    embed.add_field(
+        name="Thread",
+        value=f"<#{submission['channel_id']}>",
+        inline=True,
+    )
+    embed.add_field(
+        name="File",
+        value=f"`{submission.get('filename', 'image')}` ({_format_bytes(submission.get('file_size'))})"[:1024],
+        inline=True,
+    )
+
+    notes = submission.get("notes")
+    if notes:
+        embed.add_field(name="Submitter Notes", value=str(notes)[:1024], inline=False)
+
+    # Drive / Attachment links
+    link_lines: list[str] = []
+    if submission.get("drive_folder_url"):
+        link_lines.append(
+            f"📁 {_format_link_or_code('Drive Folder', str(submission['drive_folder_url']))}"
+        )
+    if submission.get("drive_file_url"):
+        link_lines.append(
+            f"🖼️ {_format_link_or_code('Submitted File', str(submission['drive_file_url']))}"
+        )
+    if submission.get("original_url"):
+        link_lines.append(
+            f"🔗 {_format_link_or_code('Discord Attachment', str(submission['original_url']))}"
+        )
+    if drive_error:
+        link_lines.append(f"⚠️ Drive upload error: `{drive_error[:240]}`")
+    elif not submission.get("drive_folder_url") and drive_status is not None and not drive_status.enabled:
+        link_lines.append(f"ℹ️ Google Drive disabled (`{drive_status.mode}`)")
+
+    if link_lines:
+        embed.add_field(
+            name="Files & Links",
+            value="\n".join(link_lines)[:1024],
+            inline=False,
+        )
+
+    # Game placement status
+    placement_status = str(submission.get("game_placement_status") or "queued")
+    placement_labels = {
+        "queued": "⏳ Queued",
+        "processing": "⚙️ Processing",
+        "placed": "✅ Placed",
+        "failed": "❌ Failed",
+        "skipped": "⏭️ Skipped",
+    }
+    placement_lines = [placement_labels.get(placement_status, placement_status)]
+    if submission.get("inferred_target_path"):
+        placement_lines.append(f"Target: `{str(submission['inferred_target_path'])[:300]}`")
+    if submission.get("proof_drive_url"):
+        placement_lines.append(
+            f"📸 {_format_link_or_code('Proof Screenshot', str(submission['proof_drive_url']))}"
+        )
+    if submission.get("placement_error"):
+        placement_lines.append(f"Error: `{str(submission['placement_error'])[:300]}`")
+    embed.add_field(
+        name="Game Placement",
+        value="\n".join(placement_lines)[:1024],
+        inline=False,
+    )
+
+    if review_status != "pending_review":
+        review_lines: list[str] = []
+        if submission.get("admin_id"):
+            review_lines.append(f"Reviewed by: <@{submission['admin_id']}>")
+        if submission.get("review_note"):
+            review_lines.append(f"Note: {str(submission['review_note'])[:800]}")
+        if review_lines:
+            embed.add_field(
+                name="Review",
+                value="\n".join(review_lines)[:1024],
+                inline=False,
+            )
+
+    original_url = submission.get("original_url")
+    content_type = str(submission.get("content_type") or "")
+    if (
+        isinstance(original_url, str)
+        and original_url.startswith(("http://", "https://"))
+        and content_type != "image/svg+xml"
+    ):
+        embed.set_image(url=original_url)
+
+    embed.set_footer(
+        text=f"Submission #{submission['id']} • Review: {review_status} • Placement: {placement_status}"
+    )
+    return embed
+
+
+async def process_task_submission(
+    *,
+    client: TeamBot,
+    guild_id: int,
+    channel_id: int,
+    task_row: dict[str, Any],
+    submitter: discord.abc.User,
+    attachment: discord.Attachment,
+    notes: Optional[str] = None,
+) -> dict[str, Any]:
+    """Validate, stage, persist, upload to Drive, and notify admins for a task submission."""
+    max_bytes = getattr(client.drive, "max_bytes", 25 * 1024 * 1024)
+    if getattr(attachment, "size", 0) and attachment.size > max_bytes:
+        raise DriveValidationError(
+            f"Image size ({_format_bytes(attachment.size)}) exceeds maximum allowed ({_format_bytes(max_bytes)})."
+        )
+
+    data = await attachment.read()
+    raw_ct = getattr(attachment, "content_type", None)
+    effective_ct = (
+        raw_ct
+        if raw_ct
+        and raw_ct.split(";", 1)[0].strip().lower() != "application/octet-stream"
+        else None
+    )
+    safe_filename, canonical_mime = client.drive.validate_image(
+        attachment.filename,
+        data,
+        content_type=effective_ct,
+    )
+
+    staged_path = await _stage_submission_file(
+        task_row.get("id"), safe_filename, data
+    )
+    cleaned_notes = notes.strip()[:2000] if notes and notes.strip() else None
+
+    try:
+        submission_id = client.db.create_submission(
+            guild_id=guild_id,
+            channel_id=channel_id,
+            task_id=task_row.get("id"),
+            task_title=str(task_row.get("title") or "Untitled task"),
+            submitter_id=submitter.id,
+            filename=safe_filename,
+            content_type=canonical_mime,
+            file_size=len(data),
+            notes=cleaned_notes,
+            original_url=getattr(attachment, "url", None),
+            local_path=str(staged_path),
+        )
+    except Exception:
+        try:
+            staged_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    guild_cfg = client.db.get_guild_config(guild_id)
+    guild_root_folder_id = (
+        guild_cfg.get("drive_root_folder_id") if guild_cfg else None
+    )
+    drive_status = client.drive.status()
+    effective_root_folder_id = guild_root_folder_id or drive_status.root_folder_id
+    should_upload_drive = (
+        (drive_status.mode == "local" and drive_status.enabled)
+        or (
+            drive_status.mode in ("oauth2", "service_account")
+            and bool(effective_root_folder_id)
+        )
+    )
+    drive_error: Optional[str] = None
+
+    if should_upload_drive:
+        try:
+            folder_ref = await client.drive.create_submission_folder(
+                task_row.get("id") or 0,
+                submission_id,
+                str(task_row.get("title") or "submission"),
+                public_read=True,
+                parent_folder_id=(
+                    guild_root_folder_id
+                    if drive_status.mode == "local"
+                    else effective_root_folder_id
+                ),
+            )
+            upload_ref = await client.drive.upload_submission_image(
+                folder_ref.folder_id,
+                safe_filename,
+                data,
+                content_type=canonical_mime,
+            )
+            client.db.update_submission_drive(
+                submission_id,
+                drive_folder_id=folder_ref.folder_id,
+                drive_folder_url=folder_ref.web_view_link,
+                drive_file_id=upload_ref.file_id,
+                drive_file_url=upload_ref.web_view_link,
+            )
+            if folder_ref.is_local:
+                logger.info(
+                    "Submission #%s saved in Drive local fallback: %s",
+                    submission_id,
+                    upload_ref.file_id,
+                )
+            else:
+                logger.info(
+                    "Submission #%s uploaded to Google Drive folder %s (file %s)",
+                    submission_id,
+                    folder_ref.folder_id,
+                    upload_ref.file_id,
+                )
+        except (DriveError, Exception) as exc:
+            drive_error = str(exc)
+            logger.exception(
+                "Drive upload failed for submission #%s (mode=%s): %s",
+                submission_id,
+                drive_status.mode,
+                exc,
+            )
+    elif drive_status.mode in ("oauth2", "service_account"):
+        logger.info(
+            "Google Drive root folder not configured for guild %s (mode=%s); "
+            "skipping Drive upload for submission #%s",
+            guild_id,
+            drive_status.mode,
+            submission_id,
+        )
+    else:
+        logger.info(
+            "Google Drive disabled (%s); skipping Drive upload for submission #%s",
+            drive_status.reason,
+            submission_id,
+        )
+
+    submission = client.db.get_submission(submission_id)
+    assert submission is not None
+
+    embed = build_submission_embed(
+        submission, drive_status=drive_status, drive_error=drive_error
+    )
+    view = SubmissionReviewView(
+        submission_id, review_status=submission["review_status"]
+    )
+
+    notified_target: Optional[str] = None
+    notif_channel_id = (
+        guild_cfg.get("notification_channel_id") if guild_cfg else None
+    )
+    if notif_channel_id:
+        notif_channel = await fetch_messageable(client, int(notif_channel_id))
+        if notif_channel is not None:
+            try:
+                sent_msg = await notif_channel.send(embed=embed, view=view)
+                client.db.update_submission_notification(
+                    submission_id, int(notif_channel_id), sent_msg.id
+                )
+                notified_target = f"<#{notif_channel_id}>"
+            except discord.DiscordException as exc:
+                logger.warning(
+                    "Failed to post submission #%s notification to channel %s: %s",
+                    submission_id,
+                    notif_channel_id,
+                    exc,
+                )
+
+    if notified_target is None:
+        admins = client.db.list_guild_admins(guild_id)
+        dm_count = 0
+        saved_dm_ref = False
+        for admin_row in admins:
+            admin_uid = int(admin_row["user_id"])
+            try:
+                admin_user = client.get_user(admin_uid) or await client.fetch_user(
+                    admin_uid
+                )
+                dm_msg = await admin_user.send(embed=embed, view=view)
+                dm_count += 1
+                if not saved_dm_ref:
+                    client.db.update_submission_notification(
+                        submission_id, dm_msg.channel.id, dm_msg.id
+                    )
+                    saved_dm_ref = True
+            except discord.DiscordException as exc:
+                logger.warning(
+                    "Failed to DM admin %s for submission #%s: %s",
+                    admin_uid,
+                    submission_id,
+                    exc,
+                )
+        if dm_count > 0:
+            notified_target = f"{dm_count} admin(s) via DM"
+        else:
+            logger.warning(
+                "No admin notification channel or reachable guild admins configured for guild %s (submission #%s).",
+                guild_id,
+                submission_id,
+            )
+
+    refreshed = client.db.get_submission(submission_id) or submission
+    return {
+        "submission": refreshed,
+        "drive_status": drive_status,
+        "drive_error": drive_error,
+        "notified_target": notified_target,
+    }
 
 
 def _text_hash(text: str) -> str:
@@ -141,18 +597,132 @@ class TeamBot(commands.Bot):
         if os.getenv("ENABLE_MESSAGE_CONTENT_INTENT", "").lower() in ("1", "true", "yes"):
             intents.message_content = True
         super().__init__(command_prefix="!", intents=intents)
+        self.db = db
+        self.drive = DriveService.from_env()
+        self.agent_api: Optional[AgentAPIServer] = None
 
     async def setup_hook(self) -> None:
         self.add_view(TaskListActionsView(page=2, total_pages=3))
         self.add_view(MeetingPanelView())
+        self.add_dynamic_items(SubmissionApproveButton, SubmissionReviseButton)
         self.tree.add_command(MeetingGroup())
         self.tree.add_command(TaskGroup())
         self.tree.add_command(CongratulateGroup())
+        self.tree.add_command(AdminGroup())
         await self.tree.sync()
+
+        agent_port_raw = os.getenv("AGENT_API_PORT", "").strip()
+        agent_token = os.getenv("AGENT_API_TOKEN", "").strip()
+        if agent_port_raw and agent_token:
+            try:
+                agent_port = int(agent_port_raw)
+            except ValueError:
+                logger.error(
+                    "Invalid AGENT_API_PORT=%r; AgentAPIServer not started.",
+                    agent_port_raw,
+                )
+            else:
+                if not (1 <= agent_port <= 65535):
+                    logger.error(
+                        "Invalid AGENT_API_PORT=%r (must be between 1 and 65535); AgentAPIServer not started.",
+                        agent_port_raw,
+                    )
+                else:
+                    agent_host = (
+                        os.getenv("AGENT_API_HOST", "127.0.0.1").strip() or "127.0.0.1"
+                    )
+                    api_kwargs: dict[str, Any] = {
+                        "host": agent_host,
+                        "port": agent_port,
+                        "token": agent_token,
+                        "on_submission_updated": self.refresh_submission_notification,
+                    }
+                    max_proof_raw = os.getenv("AGENT_API_MAX_PROOF_BYTES", "").strip()
+                    if max_proof_raw:
+                        try:
+                            max_proof_bytes = int(max_proof_raw)
+                        except ValueError:
+                            logger.warning(
+                                "Invalid AGENT_API_MAX_PROOF_BYTES=%r; using default.",
+                                max_proof_raw,
+                            )
+                        else:
+                            if max_proof_bytes > 0:
+                                api_kwargs["max_proof_bytes"] = max_proof_bytes
+                            else:
+                                logger.warning(
+                                    "Invalid AGENT_API_MAX_PROOF_BYTES=%r (must be > 0); using default.",
+                                    max_proof_raw,
+                                )
+                    try:
+                        server = AgentAPIServer(self.db, self.drive, **api_kwargs)
+                        await server.start()
+                        self.agent_api = server
+                    except Exception:
+                        logger.exception(
+                            "Failed to start AgentAPIServer on %s:%s; continuing without Agent API.",
+                            agent_host,
+                            agent_port,
+                        )
+                        self.agent_api = None
+        elif agent_port_raw or agent_token:
+            logger.warning(
+                "Both AGENT_API_PORT and AGENT_API_TOKEN must be set to enable AgentAPIServer."
+            )
+
         meeting_scheduler_loop.start()
         task_deadline_ping_loop.start()
         task_list_refresh_loop.start()
         logger.info("Slash commands synced and background loops started.")
+
+    async def refresh_submission_notification(self, submission_id: int) -> bool:
+        """Rebuild and edit the stored Discord notification message for a submission."""
+        sub = self.db.get_submission(submission_id)
+        if not sub:
+            return False
+        channel_id = sub.get("discord_notification_channel_id")
+        msg_id = sub.get("discord_notification_msg_id")
+        if not channel_id or not msg_id:
+            return False
+        channel = await fetch_messageable(self, int(channel_id))
+        if channel is None:
+            return False
+        try:
+            msg = await channel.fetch_message(int(msg_id))
+            embed = build_submission_embed(sub, drive_status=self.drive.status())
+            view = SubmissionReviewView(
+                submission_id,
+                review_status=str(sub.get("review_status") or "pending_review"),
+            )
+            await msg.edit(embed=embed, view=view)
+            return True
+        except discord.DiscordException as exc:
+            logger.warning(
+                "Failed to refresh notification message %s in channel %s for submission #%s: %s",
+                msg_id,
+                channel_id,
+                submission_id,
+                exc,
+            )
+            return False
+
+    async def close(self) -> None:
+        for waiter_task in list(_pending_submission_waiters.values()):
+            if not waiter_task.done():
+                waiter_task.cancel()
+        _pending_submission_waiters.clear()
+        if self.agent_api is not None:
+            try:
+                await self.agent_api.stop()
+            except Exception:
+                logger.exception("Error stopping AgentAPIServer")
+            self.agent_api = None
+        if self.drive is not None:
+            try:
+                await self.drive.close()
+            except Exception:
+                logger.exception("Error closing DriveService")
+        await super().close()
 
     async def on_ready(self) -> None:
         logger.info("Logged in as %s (ID: %s)", self.user, self.user.id if self.user else "?")
@@ -1287,6 +1857,8 @@ class ConfirmClearView(discord.ui.View):
     async def confirm_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        if not await _require_task_admin(interaction):
+            return
         await interaction.response.defer(ephemeral=True)
         try:
             db.clear_tasks(self.task_list_id)
@@ -1327,6 +1899,596 @@ class ConfirmClearView(discord.ui.View):
         await interaction.response.edit_message(
             content="Clear cancelled. No tasks were deleted.", view=None
         )
+
+
+def _pick_image_attachment(
+    attachments: list[discord.Attachment],
+) -> discord.Attachment:
+    for att in attachments:
+        ext = Path(att.filename or "").suffix.lower()
+        if ext in EXTENSION_TO_MIME:
+            return att
+    return attachments[0]
+
+
+def _strip_bot_mention(content: str, bot_user_id: Optional[int]) -> Optional[str]:
+    if not content:
+        return None
+    cleaned = content
+    if bot_user_id is not None:
+        cleaned = re.sub(rf"<@!?{bot_user_id}>", "", cleaned)
+    cleaned = cleaned.strip()
+    return cleaned or None
+
+
+def _format_submission_confirmation(result: dict[str, Any]) -> str:
+    sub = result["submission"]
+    drive_error = result.get("drive_error")
+    notified_target = result.get("notified_target")
+    task_label = (
+        f"`[#{sub['task_id']}]` **{sub['task_title']}**"
+        if sub.get("task_id") is not None
+        else f"**{sub['task_title']}**"
+    )
+    lines = [
+        f"📤 Received submission **`#{sub['id']}`** for {task_label} (`{sub['filename']}`).",
+        "⏳ Status: **Pending Admin Review**",
+    ]
+    folder_url = sub.get("drive_folder_url")
+    if folder_url:
+        lines.append(f"📁 {_format_link_or_code('Drive Folder', str(folder_url))}")
+    elif drive_error:
+        lines.append(
+            f"⚠️ Google Drive upload failed (`{str(drive_error)[:180]}`), but your submission was still recorded."
+        )
+    if notified_target:
+        lines.append(f"🔔 Admins notified in {notified_target}.")
+    else:
+        lines.append(
+            "ℹ️ No admin review channel or admins are configured yet (ask an admin to run `/admin channel` or `/admin add`)."
+        )
+    return "\n".join(lines)
+
+
+async def _notify_submitter(
+    client: TeamBot,
+    submission: dict[str, Any],
+    *,
+    thread_message: str,
+    dm_message: str,
+) -> None:
+    channel = await fetch_messageable(client, int(submission["channel_id"]))
+    if channel is not None:
+        try:
+            await channel.send(thread_message[:2000])
+        except discord.DiscordException as exc:
+            logger.warning(
+                "Failed to notify submitter in thread %s for submission #%s: %s",
+                submission.get("channel_id"),
+                submission.get("id"),
+                exc,
+            )
+    submitter_id = submission.get("submitter_id")
+    if submitter_id:
+        try:
+            user = client.get_user(int(submitter_id)) or await client.fetch_user(
+                int(submitter_id)
+            )
+            await user.send(dm_message[:2000])
+        except discord.DiscordException as exc:
+            logger.debug(
+                "Could not DM submitter %s for submission #%s: %s",
+                submitter_id,
+                submission.get("id"),
+                exc,
+            )
+
+
+class SubmitTaskSelect(discord.ui.Select):
+    def __init__(
+        self, guild_id: int, channel_id: int, open_tasks: list[dict]
+    ) -> None:
+        self.guild_id = guild_id
+        self.channel_id = channel_id
+        options = [
+            discord.SelectOption(
+                label=f"#{t['id']} {t['title']}"[:100],
+                description=(
+                    f"Due {format_display_date(t['deadline'])}"
+                    if t.get("deadline")
+                    else "No deadline"
+                ),
+                value=str(t["id"]),
+            )
+            for t in open_tasks[:25]
+        ]
+        placeholder = "Select an open task to submit work for..."
+        if len(open_tasks) > 25:
+            placeholder = f"Showing first 25 of {len(open_tasks)} open tasks..."
+        super().__init__(
+            placeholder=placeholder,
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        task_id = int(self.values[0])
+        task_list = db.get_task_list_by_channel(self.channel_id)
+        task_row = db.get_task(task_id)
+        if (
+            not task_list
+            or not task_row
+            or task_row["task_list_id"] != task_list["id"]
+        ):
+            await interaction.response.edit_message(
+                content="⚠️ That task is no longer available in this thread.",
+                view=None,
+            )
+            return
+        if task_row["status"] == "done":
+            await interaction.response.edit_message(
+                content=f"Task `[#{task_id}]` is already marked as done.",
+                view=None,
+            )
+            return
+
+        bot_mention = bot.user.mention if bot.user else "@bot"
+        max_size_label = _format_bytes(getattr(bot.drive, "max_bytes", 25 * 1024 * 1024))
+        prompt = (
+            f"📤 Submitting for **`[#{task_row['id']}]` {task_row['title']}**\n"
+            f"Upload your image (**PNG, JPEG, WebP, GIF, or SVG**, up to **{max_size_label}**) using either option:\n"
+            f"1. **Reply in this thread mentioning {bot_mention}** with your image attached within **180 seconds** "
+            f"(any extra text is saved as notes).\n"
+            f"2. Or run **`/task submit`** directly with your image attached."
+        )
+        await interaction.response.edit_message(content=prompt, view=None)
+
+        wait_key = (self.channel_id, interaction.user.id)
+        existing_waiter = _pending_submission_waiters.get(wait_key)
+        if existing_waiter is not None and not existing_waiter.done():
+            existing_waiter.cancel()
+
+        waiter = asyncio.create_task(
+            self._wait_for_upload(interaction, task_row, wait_key)
+        )
+        _pending_submission_waiters[wait_key] = waiter
+
+    async def _wait_for_upload(
+        self,
+        interaction: discord.Interaction,
+        task_row: dict[str, Any],
+        wait_key: tuple[int, int],
+    ) -> None:
+        def _check(msg: discord.Message) -> bool:
+            return (
+                msg.channel.id == self.channel_id
+                and msg.author.id == interaction.user.id
+                and bool(msg.attachments)
+            )
+
+        try:
+            msg: discord.Message = await bot.wait_for(
+                "message", timeout=180.0, check=_check
+            )
+        except asyncio.CancelledError:
+            return
+        except asyncio.TimeoutError:
+            try:
+                await interaction.edit_original_response(
+                    content=(
+                        f"⏱️ Timed out waiting for an image upload for **`[#{task_row['id']}]` {task_row['title']}** (180s).\n"
+                        "Click **Submit** again or use `/task submit` whenever you're ready."
+                    ),
+                    view=None,
+                )
+            except discord.DiscordException:
+                pass
+            return
+        finally:
+            if _pending_submission_waiters.get(wait_key) is asyncio.current_task():
+                _pending_submission_waiters.pop(wait_key, None)
+
+        task_id = task_row.get("id")
+        latest_task = db.get_task(int(task_id)) if task_id is not None else None
+        if not latest_task:
+            err_msg = (
+                f"⚠️ Task `[#{task_id}]` is no longer available (it may have been deleted). "
+                "Your submission was not saved."
+            )
+            replied = False
+            try:
+                await msg.reply(err_msg, mention_author=False)
+                replied = True
+            except discord.DiscordException:
+                pass
+            try:
+                await interaction.edit_original_response(content=err_msg, view=None)
+            except discord.DiscordException:
+                if not replied:
+                    await _send_interaction_error(interaction, err_msg)
+            return
+        if latest_task.get("status") == "done":
+            err_msg = (
+                f"⚠️ Task `[#{task_id}]` is already marked as done. "
+                "Your submission was not saved."
+            )
+            replied = False
+            try:
+                await msg.reply(err_msg, mention_author=False)
+                replied = True
+            except discord.DiscordException:
+                pass
+            try:
+                await interaction.edit_original_response(content=err_msg, view=None)
+            except discord.DiscordException:
+                if not replied:
+                    await _send_interaction_error(interaction, err_msg)
+            return
+
+        attachment = _pick_image_attachment(list(msg.attachments))
+        notes = _strip_bot_mention(msg.content, bot.user.id if bot.user else None)
+        try:
+            result = await process_task_submission(
+                client=bot,
+                guild_id=self.guild_id,
+                channel_id=self.channel_id,
+                task_row=latest_task,
+                submitter=msg.author,
+                attachment=attachment,
+                notes=notes,
+            )
+        except DriveValidationError as exc:
+            err_msg = (
+                f"❌ Submission rejected: {exc}\n"
+                "Please upload a valid **PNG, JPEG, WebP, GIF, or SVG** image using **Submit** or `/task submit`."
+            )
+            try:
+                await msg.reply(err_msg, mention_author=False)
+            except discord.DiscordException:
+                await _send_interaction_error(interaction, err_msg)
+            return
+        except Exception:
+            logger.exception(
+                "Error processing thread submission for task #%s in channel %s",
+                task_row.get("id"),
+                self.channel_id,
+            )
+            err_msg = "⚠️ Something went wrong while processing your submission. Please try `/task submit`."
+            try:
+                await msg.reply(err_msg, mention_author=False)
+            except discord.DiscordException:
+                await _send_interaction_error(interaction, err_msg)
+            return
+
+        confirmation = _format_submission_confirmation(result)
+        try:
+            await msg.reply(confirmation, mention_author=False)
+        except discord.DiscordException:
+            pass
+        try:
+            await interaction.edit_original_response(content=confirmation, view=None)
+        except discord.DiscordException:
+            pass
+
+
+class SubmitTaskSelectView(discord.ui.View):
+    def __init__(
+        self, guild_id: int, channel_id: int, open_tasks: list[dict]
+    ) -> None:
+        super().__init__(timeout=180)
+        self.add_item(SubmitTaskSelect(guild_id, channel_id, open_tasks))
+
+
+class RevisionModal(discord.ui.Modal, title="Request Revision"):
+    feedback_input = discord.ui.TextInput(
+        label="Revision feedback / notes",
+        style=discord.TextStyle.paragraph,
+        placeholder="Describe what needs to be changed or fixed...",
+        required=True,
+        max_length=1000,
+    )
+
+    def __init__(
+        self,
+        submission_id: int,
+        *,
+        source_message: Optional[discord.Message] = None,
+    ) -> None:
+        super().__init__()
+        self.submission_id = submission_id
+        self.source_message = source_message
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        sub = db.get_submission(self.submission_id)
+        if not sub:
+            await interaction.response.send_message(
+                f"Submission `#{self.submission_id}` was not found.", ephemeral=True
+            )
+            return
+        if not is_submission_admin(interaction, int(sub["guild_id"])):
+            await interaction.response.send_message(ADMIN_ONLY_ERROR, ephemeral=True)
+            return
+        if sub.get("review_status") == "approved":
+            await interaction.response.send_message(
+                "This submission has already been approved.",
+                ephemeral=True,
+            )
+            await bot.refresh_submission_notification(self.submission_id)
+            return
+
+        note = self.feedback_input.value.strip()
+        if not note:
+            await interaction.response.send_message(
+                "Please enter a feedback note explaining the requested revision.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            reviewed = db.review_submission(
+                self.submission_id,
+                status="revision_requested",
+                admin_id=interaction.user.id,
+                review_note=note,
+            )
+            if not reviewed:
+                latest = db.get_submission(self.submission_id)
+                if latest and latest.get("review_status") == "approved":
+                    await interaction.followup.send(
+                        "This submission has already been approved.",
+                        ephemeral=True,
+                    )
+                    await bot.refresh_submission_notification(self.submission_id)
+                else:
+                    await interaction.followup.send(
+                        f"Submission `#{self.submission_id}` could not be updated.",
+                        ephemeral=True,
+                    )
+                return
+
+            embed = build_submission_embed(
+                reviewed, drive_status=bot.drive.status()
+            )
+            view = SubmissionReviewView(
+                self.submission_id, review_status="revision_requested"
+            )
+
+            edited_stored = False
+            if self.source_message is not None:
+                try:
+                    await self.source_message.edit(embed=embed, view=view)
+                    if self.source_message.id == reviewed.get("discord_notification_msg_id"):
+                        edited_stored = True
+                except discord.DiscordException as exc:
+                    logger.warning(
+                        "Failed to edit source review message for submission #%s: %s",
+                        self.submission_id,
+                        exc,
+                    )
+            if not edited_stored:
+                await bot.refresh_submission_notification(self.submission_id)
+
+            task_label = (
+                f"`[#{reviewed['task_id']}]` **{reviewed['task_title']}**"
+                if reviewed.get("task_id") is not None
+                else f"**{reviewed['task_title']}**"
+            )
+            thread_msg = (
+                f"🔄 <@{reviewed['submitter_id']}>, **revision requested** on submission **`#{self.submission_id}`** "
+                f"for {task_label} by {interaction.user.mention}:\n> {note}\n"
+                "Use the **Submit** button or `/task submit` when ready to resubmit."
+            )
+            dm_msg = (
+                f"🔄 Revision requested on your submission **`#{self.submission_id}`** "
+                f"for {task_label} in <#{reviewed['channel_id']}>:\n> {note}"
+            )
+            await _notify_submitter(
+                bot, reviewed, thread_message=thread_msg, dm_message=dm_msg
+            )
+            await interaction.followup.send(
+                f"🔄 Requested revision on submission **`#{self.submission_id}`** and notified <@{reviewed['submitter_id']}>.",
+                ephemeral=True,
+            )
+        except Exception:
+            logger.exception(
+                "Error requesting revision for submission #%s", self.submission_id
+            )
+            await _send_interaction_error(
+                interaction,
+                "⚠️ Failed to request revision. Please try again.",
+            )
+
+
+class SubmissionApproveButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"sub:approve:(?P<id>[0-9]+)",
+):
+    def __init__(self, submission_id: int, *, disabled: bool = False) -> None:
+        super().__init__(
+            discord.ui.Button(
+                label="Approve",
+                emoji="✅",
+                style=discord.ButtonStyle.success,
+                custom_id=f"sub:approve:{submission_id}",
+                disabled=disabled,
+            )
+        )
+        self.submission_id: int = submission_id
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Item,
+        match: re.Match[str],
+    ) -> SubmissionApproveButton:
+        return cls(int(match.group("id")))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        sub = db.get_submission(self.submission_id)
+        if not sub:
+            await interaction.response.send_message(
+                f"Submission `#{self.submission_id}` was not found.", ephemeral=True
+            )
+            return
+        if not is_submission_admin(interaction, int(sub["guild_id"])):
+            await interaction.response.send_message(ADMIN_ONLY_ERROR, ephemeral=True)
+            return
+        if sub.get("review_status") == "approved":
+            await interaction.response.send_message(
+                "This submission has already been approved.",
+                ephemeral=True,
+            )
+            await bot.refresh_submission_notification(self.submission_id)
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            reviewed = db.review_submission(
+                self.submission_id,
+                status="approved",
+                admin_id=interaction.user.id,
+            )
+            if not reviewed:
+                latest = db.get_submission(self.submission_id)
+                if latest and latest.get("review_status") == "approved":
+                    await interaction.followup.send(
+                        "This submission has already been approved.",
+                        ephemeral=True,
+                    )
+                    await bot.refresh_submission_notification(self.submission_id)
+                else:
+                    await interaction.followup.send(
+                        f"Submission `#{self.submission_id}` could not be updated.",
+                        ephemeral=True,
+                    )
+                return
+
+            transitioned = False
+            task_id = reviewed.get("task_id")
+            if task_id is not None:
+                task_row = db.get_task(int(task_id))
+                if task_row and task_row["status"] != "done":
+                    db.update_task(int(task_id), status="done")
+                    transitioned = True
+
+            if transitioned:
+                await sync_or_post_task_list_message(bot, int(reviewed["channel_id"]))
+                await _send_task_congrats(int(reviewed["channel_id"]), 1)
+
+            embed = build_submission_embed(
+                reviewed, drive_status=bot.drive.status()
+            )
+            view = SubmissionReviewView(
+                self.submission_id, review_status="approved"
+            )
+
+            edited_stored = False
+            if interaction.message is not None:
+                try:
+                    await interaction.message.edit(embed=embed, view=view)
+                    if interaction.message.id == reviewed.get("discord_notification_msg_id"):
+                        edited_stored = True
+                except discord.DiscordException as exc:
+                    logger.warning(
+                        "Failed to edit approval message for submission #%s: %s",
+                        self.submission_id,
+                        exc,
+                    )
+            if not edited_stored:
+                await bot.refresh_submission_notification(self.submission_id)
+
+            task_label = (
+                f"`[#{reviewed['task_id']}]` **{reviewed['task_title']}**"
+                if reviewed.get("task_id") is not None
+                else f"**{reviewed['task_title']}**"
+            )
+            done_suffix = " The task has been marked **Done** (🟩)." if transitioned else ""
+            thread_msg = (
+                f"✅ <@{reviewed['submitter_id']}>, your submission **`#{self.submission_id}`** "
+                f"for {task_label} was **approved** by {interaction.user.mention}!{done_suffix}"
+            )
+            dm_msg = (
+                f"✅ Your submission **`#{self.submission_id}`** for {task_label} "
+                f"in <#{reviewed['channel_id']}> was **approved**!{done_suffix}"
+            )
+            await _notify_submitter(
+                bot, reviewed, thread_message=thread_msg, dm_message=dm_msg
+            )
+            await interaction.followup.send(
+                f"✅ Approved submission **`#{self.submission_id}`**.{done_suffix}",
+                ephemeral=True,
+            )
+        except Exception:
+            logger.exception(
+                "Error approving submission #%s", self.submission_id
+            )
+            await _send_interaction_error(
+                interaction,
+                "⚠️ Failed to approve submission. Please try again.",
+            )
+
+
+class SubmissionReviseButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"sub:revise:(?P<id>[0-9]+)",
+):
+    def __init__(self, submission_id: int, *, disabled: bool = False) -> None:
+        super().__init__(
+            discord.ui.Button(
+                label="Request Revision",
+                emoji="🔄",
+                style=discord.ButtonStyle.secondary,
+                custom_id=f"sub:revise:{submission_id}",
+                disabled=disabled,
+            )
+        )
+        self.submission_id: int = submission_id
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Item,
+        match: re.Match[str],
+    ) -> SubmissionReviseButton:
+        return cls(int(match.group("id")))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        sub = db.get_submission(self.submission_id)
+        if not sub:
+            await interaction.response.send_message(
+                f"Submission `#{self.submission_id}` was not found.", ephemeral=True
+            )
+            return
+        if not is_submission_admin(interaction, int(sub["guild_id"])):
+            await interaction.response.send_message(ADMIN_ONLY_ERROR, ephemeral=True)
+            return
+        if sub.get("review_status") == "approved":
+            await interaction.response.send_message(
+                "This submission has already been approved.",
+                ephemeral=True,
+            )
+            await bot.refresh_submission_notification(self.submission_id)
+            return
+        await interaction.response.send_modal(
+            RevisionModal(self.submission_id, source_message=interaction.message)
+        )
+
+
+class SubmissionReviewView(discord.ui.View):
+    def __init__(
+        self,
+        submission_id: int,
+        *,
+        review_status: str = "pending_review",
+    ) -> None:
+        super().__init__(timeout=None)
+        disabled = review_status == "approved"
+        self.add_item(SubmissionApproveButton(submission_id, disabled=disabled))
+        self.add_item(SubmissionReviseButton(submission_id, disabled=disabled))
 
 
 class TaskListActionsView(discord.ui.View):
@@ -1458,6 +2620,8 @@ class TaskListActionsView(discord.ui.View):
     ) -> None:
         if not interaction.guild_id or not interaction.channel_id:
             return
+        if not await _require_task_admin(interaction):
+            return
         task_list = db.get_task_list_by_channel(interaction.channel_id)
         owner_id = (
             task_list["owner_user_id"] if task_list else interaction.user.id
@@ -1482,6 +2646,8 @@ class TaskListActionsView(discord.ui.View):
     ) -> None:
         if not interaction.channel_id:
             return
+        if not await _require_task_admin(interaction):
+            return
         task_list = db.get_task_list_by_channel(interaction.channel_id)
         if not task_list:
             await interaction.response.send_message(
@@ -1504,16 +2670,20 @@ class TaskListActionsView(discord.ui.View):
         )
 
     @discord.ui.button(
-        label="Mark Done",
-        emoji="✅",
+        label="Submit",
+        emoji="📤",
         style=discord.ButtonStyle.success,
-        custom_id="task_list:done",
+        custom_id="task_list:submit",
         row=1,
     )
-    async def done_button(
+    async def submit_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
-        if not interaction.channel_id:
+        if not interaction.guild_id or not interaction.channel_id:
+            await interaction.response.send_message(
+                "This button can only be used inside a server channel or thread.",
+                ephemeral=True,
+            )
             return
         task_list = db.get_task_list_by_channel(interaction.channel_id)
         if not task_list:
@@ -1529,12 +2699,17 @@ class TaskListActionsView(discord.ui.View):
                 "All tasks in this thread are already done!", ephemeral=True
             )
             return
-        content = "Select 1 or more tasks to mark as done:"
+        content = "Select an open task to submit your image for:"
         if len(open_tasks) > 25:
-            content += f"\n⚠️ Showing only the first **25** of **{len(open_tasks)}** open tasks (Discord dropdown limit)."
+            content += (
+                f"\n⚠️ Showing only the first **25** of **{len(open_tasks)}** open tasks "
+                "(use `/task submit` to search all open tasks)."
+            )
         await interaction.response.send_message(
             content,
-            view=BatchDoneView(interaction.channel_id, open_tasks),
+            view=SubmitTaskSelectView(
+                interaction.guild_id, interaction.channel_id, open_tasks
+            ),
             ephemeral=True,
         )
 
@@ -1549,6 +2724,8 @@ class TaskListActionsView(discord.ui.View):
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
         if not interaction.channel_id:
+            return
+        if not await _require_task_admin(interaction):
             return
         task_list = db.get_task_list_by_channel(interaction.channel_id)
         if not task_list:
@@ -1594,6 +2771,8 @@ class TaskGroup(app_commands.Group):
                 "This command can only be used inside a server.", ephemeral=True
             )
             return
+        if not await _require_task_admin(interaction):
+            return
 
         await interaction.response.defer(ephemeral=True)
         try:
@@ -1637,6 +2816,8 @@ class TaskGroup(app_commands.Group):
                 "This command can only be used inside a server.", ephemeral=True
             )
             return
+        if not await _require_task_admin(interaction):
+            return
 
         existing_list = db.get_task_list_by_channel(interaction.channel_id)
         owner_id = (
@@ -1661,6 +2842,8 @@ class TaskGroup(app_commands.Group):
     )
     async def edit_task(self, interaction: discord.Interaction) -> None:
         if not interaction.channel_id:
+            return
+        if not await _require_task_admin(interaction):
             return
         task_list = db.get_task_list_by_channel(interaction.channel_id)
         if not task_list:
@@ -1691,6 +2874,8 @@ class TaskGroup(app_commands.Group):
     async def mark_done(self, interaction: discord.Interaction) -> None:
         if not interaction.channel_id:
             return
+        if not await _require_task_admin(interaction):
+            return
         task_list = db.get_task_list_by_channel(interaction.channel_id)
         if not task_list:
             await interaction.response.send_message(
@@ -1715,6 +2900,115 @@ class TaskGroup(app_commands.Group):
         )
 
     @app_commands.command(
+        name="submit",
+        description="Submit an image for an open task in this thread for admin review.",
+    )
+    @app_commands.describe(
+        task="Open task to submit work for",
+        image="Image file to submit (PNG, JPEG, WebP, GIF, or SVG)",
+        notes="Optional notes for reviewers",
+    )
+    async def submit_task(
+        self,
+        interaction: discord.Interaction,
+        task: int,
+        image: discord.Attachment,
+        notes: Optional[str] = None,
+    ) -> None:
+        if not interaction.guild_id or not interaction.channel_id:
+            await interaction.response.send_message(
+                "This command can only be used inside a server channel or thread.",
+                ephemeral=True,
+            )
+            return
+        task_list = db.get_task_list_by_channel(interaction.channel_id)
+        if not task_list:
+            await interaction.response.send_message(
+                "No task list found in this thread.", ephemeral=True
+            )
+            return
+        task_row = db.get_task(task)
+        if not task_row or task_row["task_list_id"] != task_list["id"]:
+            await interaction.response.send_message(
+                f"Task `#{task}` was not found in this thread.", ephemeral=True
+            )
+            return
+        if task_row["status"] == "done":
+            await interaction.response.send_message(
+                f"Task `[#{task}]` is already marked as done.", ephemeral=True
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            result = await process_task_submission(
+                client=bot,
+                guild_id=interaction.guild_id,
+                channel_id=interaction.channel_id,
+                task_row=task_row,
+                submitter=interaction.user,
+                attachment=image,
+                notes=notes,
+            )
+        except DriveValidationError as exc:
+            await interaction.followup.send(
+                f"❌ Submission rejected: {exc}\n"
+                "Please attach a valid **PNG, JPEG, WebP, GIF, or SVG** image.",
+                ephemeral=True,
+            )
+            return
+        except Exception:
+            logger.exception(
+                "Error in /task submit for task #%s in channel %s",
+                task,
+                interaction.channel_id,
+            )
+            await _send_interaction_error(
+                interaction,
+                "⚠️ Failed to process your submission. Please try again.",
+            )
+            return
+
+        confirmation = _format_submission_confirmation(result)
+        await interaction.followup.send(confirmation, ephemeral=True)
+        sub = result["submission"]
+        channel = await fetch_messageable(bot, interaction.channel_id)
+        if channel is not None:
+            try:
+                await channel.send(
+                    f"📤 {interaction.user.mention} submitted `{sub['filename']}` for "
+                    f"**`[#{task_row['id']}]` {task_row['title']}** (Submission `#{sub['id']}` — pending admin review)."
+                )
+            except discord.DiscordException as exc:
+                logger.warning(
+                    "Failed to post submission notice in thread %s: %s",
+                    interaction.channel_id,
+                    exc,
+                )
+
+    @submit_task.autocomplete("task")
+    async def submit_task_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[int]]:
+        if not interaction.channel_id:
+            return []
+        task_list = db.get_task_list_by_channel(interaction.channel_id)
+        if not task_list:
+            return []
+        open_tasks = [
+            t for t in db.get_tasks_for_list(task_list["id"]) if t["status"] != "done"
+        ]
+        choices: list[app_commands.Choice[int]] = []
+        needle = current.lower()
+        for t in open_tasks:
+            label = f"#{t['id']} {t['title']}"
+            if t.get("deadline"):
+                label += f" ({format_display_date(t['deadline'])})"
+            if needle in label.lower():
+                choices.append(app_commands.Choice(name=label[:100], value=t["id"]))
+        return choices[:25]
+
+    @app_commands.command(
         name="remove",
         description="Delete a task from this thread's task list.",
     )
@@ -1723,6 +3017,8 @@ class TaskGroup(app_commands.Group):
         self, interaction: discord.Interaction, task_id: int
     ) -> None:
         if not interaction.channel_id:
+            return
+        if not await _require_task_admin(interaction):
             return
         task_list = db.get_task_list_by_channel(interaction.channel_id)
         if not task_list:
@@ -1810,6 +3106,8 @@ class TaskGroup(app_commands.Group):
                 "This command can only be used inside a server channel or thread.",
                 ephemeral=True,
             )
+            return
+        if not await _require_task_admin(interaction):
             return
         try:
             msg_id_int = int(message_id.strip())
@@ -1958,6 +3256,156 @@ class TaskGroup(app_commands.Group):
             if current.lower() in label.lower():
                 choices.append(app_commands.Choice(name=label[:100], value=t["id"]))
         return choices[:25]
+
+
+# ======================================================================
+# /admin commands (task admin management, review channel, Drive folder)
+# ======================================================================
+class AdminGroup(app_commands.Group):
+    def __init__(self) -> None:
+        super().__init__(
+            name="admin",
+            description="Configure task admins, submission review channel, and Google Drive folder.",
+        )
+
+    @app_commands.command(
+        name="add",
+        description="Add a user as a task admin who can edit tasks and review submissions.",
+    )
+    @app_commands.describe(user="Server member to grant task admin permissions")
+    async def admin_add(
+        self, interaction: discord.Interaction, user: discord.Member
+    ) -> None:
+        if not await _require_task_admin(interaction):
+            return
+        assert interaction.guild_id is not None
+        if user.bot:
+            await interaction.response.send_message(
+                "Bots cannot be added as task admins.", ephemeral=True
+            )
+            return
+        added = db.add_guild_admin(
+            interaction.guild_id, user.id, interaction.user.id
+        )
+        if added:
+            await interaction.response.send_message(
+                f"✅ Added {user.mention} as a task admin.", ephemeral=True
+            )
+        else:
+            await interaction.response.send_message(
+                f"ℹ️ {user.mention} is already a configured task admin.",
+                ephemeral=True,
+            )
+
+    @app_commands.command(
+        name="remove",
+        description="Remove a user from the configured task admins list.",
+    )
+    @app_commands.describe(user="Server member to remove from task admins")
+    async def admin_remove(
+        self, interaction: discord.Interaction, user: discord.Member
+    ) -> None:
+        if not await _require_task_admin(interaction):
+            return
+        assert interaction.guild_id is not None
+        removed = db.remove_guild_admin(interaction.guild_id, user.id)
+        if removed:
+            await interaction.response.send_message(
+                f"🗑️ Removed {user.mention} from task admins. "
+                "(Note: Discord server administrators / Manage Server members still retain access.)",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                f"ℹ️ {user.mention} was not in the configured task admins list.",
+                ephemeral=True,
+            )
+
+    @app_commands.command(
+        name="list",
+        description="List configured task admins, notification channel, and Drive folder settings.",
+    )
+    async def admin_list(self, interaction: discord.Interaction) -> None:
+        if not await _require_task_admin(interaction):
+            return
+        assert interaction.guild_id is not None
+        admins = db.list_guild_admins(interaction.guild_id)
+        cfg = db.get_guild_config(interaction.guild_id) or {}
+        drive_status = bot.drive.status()
+
+        lines = ["🛡️ **Task Admin Configuration**"]
+        if admins:
+            admin_mentions = ", ".join(f"<@{a['user_id']}>" for a in admins)
+            lines.append(f"• **Configured Admins:** {admin_mentions}")
+        else:
+            lines.append(
+                "• **Configured Admins:** _None yet (Discord Administrators & Manage Server members have access by default)_"
+            )
+
+        notif_cid = cfg.get("notification_channel_id")
+        if notif_cid:
+            lines.append(f"• **Review Notification Channel:** <#{notif_cid}>")
+        else:
+            lines.append(
+                "• **Review Notification Channel:** _Not set (falls back to DMing configured admins)_"
+            )
+
+        guild_folder = cfg.get("drive_root_folder_id")
+        if guild_folder:
+            lines.append(f"• **Guild Drive Root Folder:** `{guild_folder}`")
+        else:
+            default_root = drive_status.root_folder_id or "not configured"
+            lines.append(
+                f"• **Guild Drive Root Folder:** _Using env default (`{default_root}`)_"
+            )
+
+        lines.append(
+            f"• **Google Drive Mode:** `{drive_status.mode}` ({drive_status.reason})"
+        )
+        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+    @app_commands.command(
+        name="channel",
+        description="Set the channel where submission review notifications are posted.",
+    )
+    @app_commands.describe(channel="Text channel for admin submission notifications")
+    async def admin_channel(
+        self, interaction: discord.Interaction, channel: discord.TextChannel
+    ) -> None:
+        if not await _require_task_admin(interaction):
+            return
+        assert interaction.guild_id is not None
+        db.set_guild_notification_channel(interaction.guild_id, channel.id)
+        await interaction.response.send_message(
+            f"✅ Submission review notifications will be posted in {channel.mention}.",
+            ephemeral=True,
+        )
+
+    @app_commands.command(
+        name="drive_folder",
+        description="Set or clear this server's Google Drive root folder ID (or paste a folder URL).",
+    )
+    @app_commands.describe(
+        folder_id="Google Drive folder ID / URL, or 'none' to reset to the environment default"
+    )
+    async def admin_drive_folder(
+        self, interaction: discord.Interaction, folder_id: str
+    ) -> None:
+        if not await _require_task_admin(interaction):
+            return
+        assert interaction.guild_id is not None
+        parsed = _parse_drive_folder_id(folder_id)
+        db.set_guild_drive_root_folder(interaction.guild_id, parsed)
+        if parsed:
+            await interaction.response.send_message(
+                f"✅ Set this server's Google Drive root folder ID to `{parsed}`.",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                "✅ Cleared server Drive folder override (using environment default).",
+                ephemeral=True,
+            )
 
 
 class CongratulateGroup(

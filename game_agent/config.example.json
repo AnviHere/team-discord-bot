@@ -1,0 +1,51 @@
+{
+  "bot_api_url": "https://bot.your-tailnet.ts.net",
+  "api_token": "",
+  "poll_interval_sec": 10,
+  "game_dir": "/path/to/your/game-project",
+  "asset_dirs": [
+    "assets",
+    "public/assets"
+  ],
+  "backup_dir": "/path/to/your/game-project/.asset_backups",
+  "default_target_dir": "assets/incoming",
+  "min_confidence": 0.55,
+  "rules": [
+    {
+      "name": "title_logo",
+      "pattern": "\\b(title|main)[ _-]?logo\\b",
+      "target_file": "assets/ui/title_logo.png"
+    },
+    {
+      "name": "player_sprites",
+      "keywords": ["player", "hero", "protagonist", "chef"],
+      "target_dir": "assets/characters"
+    },
+    {
+      "name": "enemy_sprites",
+      "keywords": ["enemy", "boss", "monster", "rat"],
+      "target_dir": "assets/enemies"
+    },
+    {
+      "name": "ui_elements",
+      "pattern": "\\b(ui|hud|button|icon|badge|panel)\\b",
+      "target_dir": "assets/ui"
+    },
+    {
+      "name": "backgrounds_and_tiles",
+      "keywords": ["background", "backdrop", "tileset", "tilemap", "kitchen"],
+      "target_dir": "assets/environments"
+    }
+  ],
+  "screenshot_cmd": [
+    "npx",
+    "playwright",
+    "screenshot",
+    "--viewport-size=1280,720",
+    "--wait-for-timeout=2500",
+    "http://127.0.0.1:5173",
+    "{output_path}"
+  ],
+  "screenshot_timeout_sec": 60,
+  "dry_run": false
+}

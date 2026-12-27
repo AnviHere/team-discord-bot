@@ -128,6 +128,67 @@ class Database:
                 conn.execute(
                     "ALTER TABLE task_lists ADD COLUMN congrats_message TEXT"
                 )
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS guild_admins (
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    added_by INTEGER NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (guild_id, user_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS guild_configs (
+                    guild_id INTEGER PRIMARY KEY,
+                    notification_channel_id INTEGER,
+                    drive_root_folder_id TEXT,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+
+                CREATE TABLE IF NOT EXISTS submissions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+                    task_title TEXT NOT NULL,
+                    submitter_id INTEGER NOT NULL,
+                    filename TEXT NOT NULL,
+                    content_type TEXT,
+                    file_size INTEGER,
+                    notes TEXT,
+                    original_url TEXT,
+                    local_path TEXT,
+                    drive_file_id TEXT,
+                    drive_file_url TEXT,
+                    drive_folder_id TEXT,
+                    drive_folder_url TEXT,
+                    proof_drive_file_id TEXT,
+                    proof_drive_url TEXT,
+                    inferred_target_path TEXT,
+                    placement_attempts INTEGER NOT NULL DEFAULT 0,
+                    placement_error TEXT,
+                    game_placement_status TEXT NOT NULL DEFAULT 'queued' CHECK (game_placement_status IN ('queued', 'processing', 'placed', 'failed', 'skipped')),
+                    review_status TEXT NOT NULL DEFAULT 'pending_review' CHECK (review_status IN ('pending_review', 'approved', 'revision_requested')),
+                    admin_id INTEGER,
+                    review_note TEXT,
+                    discord_notification_msg_id INTEGER,
+                    discord_notification_channel_id INTEGER,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    reviewed_at TEXT,
+                    placed_at TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_submissions_guild_review
+                    ON submissions(guild_id, review_status);
+
+                CREATE INDEX IF NOT EXISTS idx_submissions_placement
+                    ON submissions(game_placement_status, created_at);
+
+                CREATE INDEX IF NOT EXISTS idx_submissions_task
+                    ON submissions(task_id);
+                """
+            )
 
     # ------------------------------------------------------------------
     # Meetings
@@ -522,3 +583,399 @@ class Database:
                 (value, channel_id),
             )
             return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Guild Admins
+    # ------------------------------------------------------------------
+    def add_guild_admin(self, guild_id: int, user_id: int, added_by: int) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO guild_admins (guild_id, user_id, added_by)
+                VALUES (?, ?, ?)
+                """,
+                (guild_id, user_id, added_by),
+            )
+            return cur.rowcount > 0
+
+    def remove_guild_admin(self, guild_id: int, user_id: int) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM guild_admins WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            )
+            return cur.rowcount > 0
+
+    def is_guild_admin(self, guild_id: int, user_id: int) -> bool:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM guild_admins WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            ).fetchone()
+            return row is not None
+
+    def list_guild_admins(self, guild_id: int) -> list[dict]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM guild_admins
+                WHERE guild_id = ?
+                ORDER BY created_at ASC, user_id ASC
+                """,
+                (guild_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Guild Config
+    # ------------------------------------------------------------------
+    def get_guild_config(self, guild_id: int) -> Optional[dict]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM guild_configs WHERE guild_id = ?",
+                (guild_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def set_guild_notification_channel(
+        self, guild_id: int, channel_id: Optional[int]
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO guild_configs (guild_id, notification_channel_id, updated_at)
+                VALUES (?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(guild_id) DO UPDATE SET
+                    notification_channel_id = excluded.notification_channel_id,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (guild_id, channel_id),
+            )
+
+    def set_guild_drive_root_folder(
+        self, guild_id: int, folder_id: Optional[str]
+    ) -> None:
+        value = folder_id.strip() if folder_id is not None else None
+        if value == "":
+            value = None
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO guild_configs (guild_id, drive_root_folder_id, updated_at)
+                VALUES (?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(guild_id) DO UPDATE SET
+                    drive_root_folder_id = excluded.drive_root_folder_id,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (guild_id, value),
+            )
+
+    # ------------------------------------------------------------------
+    # Submissions
+    # ------------------------------------------------------------------
+    def create_submission(
+        self,
+        *,
+        guild_id: int,
+        channel_id: int,
+        task_title: str,
+        submitter_id: int,
+        filename: str,
+        task_id: Optional[int] = None,
+        content_type: Optional[str] = None,
+        file_size: Optional[int] = None,
+        notes: Optional[str] = None,
+        original_url: Optional[str] = None,
+        local_path: Optional[str] = None,
+        drive_file_id: Optional[str] = None,
+        drive_file_url: Optional[str] = None,
+        drive_folder_id: Optional[str] = None,
+        drive_folder_url: Optional[str] = None,
+        game_placement_status: str = "queued",
+    ) -> int:
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO submissions (
+                    guild_id,
+                    channel_id,
+                    task_id,
+                    task_title,
+                    submitter_id,
+                    filename,
+                    content_type,
+                    file_size,
+                    notes,
+                    original_url,
+                    local_path,
+                    drive_file_id,
+                    drive_file_url,
+                    drive_folder_id,
+                    drive_folder_url,
+                    game_placement_status
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    guild_id,
+                    channel_id,
+                    task_id,
+                    task_title,
+                    submitter_id,
+                    filename,
+                    content_type,
+                    file_size,
+                    notes,
+                    original_url,
+                    local_path,
+                    drive_file_id,
+                    drive_file_url,
+                    drive_folder_id,
+                    drive_folder_url,
+                    game_placement_status,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def get_submission(self, submission_id: int) -> Optional[dict]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM submissions WHERE id = ?",
+                (submission_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_submissions_for_guild(
+        self,
+        guild_id: int,
+        review_status: Optional[str] = None,
+        limit: int = 25,
+    ) -> list[dict]:
+        clamped_limit = max(0, int(limit))
+        with self.connect() as conn:
+            if review_status is None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM submissions
+                    WHERE guild_id = ?
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (guild_id, clamped_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM submissions
+                    WHERE guild_id = ? AND review_status = ?
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (guild_id, review_status, clamped_limit),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def update_submission_drive(
+        self,
+        submission_id: int,
+        *,
+        drive_folder_id: Optional[str] = None,
+        drive_folder_url: Optional[str] = None,
+        drive_file_id: Optional[str] = None,
+        drive_file_url: Optional[str] = None,
+        local_path: Optional[str] = None,
+    ) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE submissions
+                SET drive_folder_id = COALESCE(?, drive_folder_id),
+                    drive_folder_url = COALESCE(?, drive_folder_url),
+                    drive_file_id = COALESCE(?, drive_file_id),
+                    drive_file_url = COALESCE(?, drive_file_url),
+                    local_path = COALESCE(?, local_path),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (
+                    drive_folder_id,
+                    drive_folder_url,
+                    drive_file_id,
+                    drive_file_url,
+                    local_path,
+                    submission_id,
+                ),
+            )
+            return cur.rowcount > 0
+
+    def update_submission_notification(
+        self, submission_id: int, channel_id: int, message_id: int
+    ) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE submissions
+                SET discord_notification_channel_id = ?,
+                    discord_notification_msg_id = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (channel_id, message_id, submission_id),
+            )
+            return cur.rowcount > 0
+
+    def list_pending_placement_submissions(self, limit: int = 10) -> list[dict]:
+        clamped_limit = max(0, int(limit))
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM submissions
+                WHERE game_placement_status = 'queued'
+                ORDER BY created_at ASC, id ASC
+                LIMIT ?
+                """,
+                (clamped_limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def claim_submission_for_placement(self, submission_id: int) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE submissions
+                SET game_placement_status = 'processing',
+                    placement_attempts = placement_attempts + 1,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND game_placement_status = 'queued'
+                """,
+                (submission_id,),
+            )
+            return cur.rowcount > 0
+
+    def requeue_stale_processing_submissions(
+        self, max_age_minutes: int = 15, max_attempts: int = 3
+    ) -> int:
+        minutes = int(max_age_minutes)
+        attempts_limit = int(max_attempts)
+        modifier = f"{-minutes:+d} minutes"
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE submissions
+                SET game_placement_status = 'failed',
+                    placement_error = 'Timed out after max placement attempts',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE game_placement_status = 'processing'
+                  AND updated_at <= datetime('now', ?)
+                  AND placement_attempts >= ?
+                """,
+                (modifier, attempts_limit),
+            )
+            cur = conn.execute(
+                """
+                UPDATE submissions
+                SET game_placement_status = 'queued',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE game_placement_status = 'processing'
+                  AND updated_at <= datetime('now', ?)
+                  AND placement_attempts < ?
+                """,
+                (modifier, attempts_limit),
+            )
+            return cur.rowcount
+
+    def mark_submission_placed(
+        self,
+        submission_id: int,
+        *,
+        proof_drive_file_id: Optional[str] = None,
+        proof_drive_url: Optional[str] = None,
+        inferred_target_path: Optional[str] = None,
+    ) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE submissions
+                SET game_placement_status = 'placed',
+                    proof_drive_file_id = COALESCE(?, proof_drive_file_id),
+                    proof_drive_url = COALESCE(?, proof_drive_url),
+                    inferred_target_path = COALESCE(?, inferred_target_path),
+                    placement_error = NULL,
+                    placed_at = CURRENT_TIMESTAMP,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (
+                    proof_drive_file_id,
+                    proof_drive_url,
+                    inferred_target_path,
+                    submission_id,
+                ),
+            )
+            return cur.rowcount > 0
+
+    def mark_submission_placement_failed(
+        self,
+        submission_id: int,
+        error: str,
+        *,
+        retryable: bool = False,
+        max_attempts: int = 3,
+    ) -> str:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT placement_attempts FROM submissions WHERE id = ?",
+                (submission_id,),
+            ).fetchone()
+            if not row:
+                return "failed"
+            attempts = int(row["placement_attempts"])
+            new_status = "queued" if (retryable and attempts < max_attempts) else "failed"
+            conn.execute(
+                """
+                UPDATE submissions
+                SET game_placement_status = ?,
+                    placement_error = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (new_status, str(error), submission_id),
+            )
+            return new_status
+
+    def review_submission(
+        self,
+        submission_id: int,
+        *,
+        status: str,
+        admin_id: int,
+        review_note: Optional[str] = None,
+    ) -> Optional[dict]:
+        if status not in ("approved", "revision_requested"):
+            raise ValueError(
+                f"Invalid review status {status!r}; expected 'approved' or 'revision_requested'"
+            )
+        cleaned_note = review_note.strip() if isinstance(review_note, str) else review_note
+        if cleaned_note == "":
+            cleaned_note = None
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE submissions
+                SET review_status = ?,
+                    admin_id = ?,
+                    review_note = ?,
+                    reviewed_at = CURRENT_TIMESTAMP,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND review_status != 'approved'
+                """,
+                (status, admin_id, cleaned_note, submission_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT * FROM submissions WHERE id = ?",
+                (submission_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
