@@ -167,10 +167,14 @@ class ProgressDatabaseTests(unittest.TestCase):
             weekday=0,
             next_run_at_utc=run1,
             created_by=99,
+            message="Happy Mondays! Don't forget to add/update tasks!",
         )
         self.assertEqual(saved["guild_id"], 1)
         self.assertEqual(saved["active"], 1)
         self.assertEqual(saved["mention_role_ids"], "123,456")
+        self.assertEqual(
+            saved["message"], "Happy Mondays! Don't forget to add/update tasks!"
+        )
         self.assertEqual(len(self.db.list_active_progress_schedules()), 1)
 
         run2 = to_utc_iso(datetime(2027, 1, 11, 9, 0, tzinfo=MANILA_TZ))
@@ -197,6 +201,26 @@ class ProgressDatabaseTests(unittest.TestCase):
         self.assertEqual(reactivated["active"], 1)
         self.assertEqual(reactivated["channel_id"], 501)
         self.assertEqual(reactivated["weekday"], 1)
+        self.assertEqual(reactivated["message"], "")
+
+    def test_progress_panel_lifecycle(self) -> None:
+        self.assertIsNone(self.db.get_progress_panel(1))
+        self.assertEqual(self.db.list_progress_panels(), [])
+
+        panel = self.db.set_progress_panel(1, 200, 300)
+        self.assertEqual(panel["guild_id"], 1)
+        self.assertEqual(panel["channel_id"], 200)
+        self.assertEqual(panel["message_id"], 300)
+        self.assertEqual(len(self.db.list_progress_panels()), 1)
+
+        updated = self.db.set_progress_panel(1, 201, 301)
+        self.assertEqual(updated["channel_id"], 201)
+        self.assertEqual(updated["message_id"], 301)
+        self.assertEqual(len(self.db.list_progress_panels()), 1)
+
+        self.assertTrue(self.db.delete_progress_panel(1))
+        self.assertFalse(self.db.delete_progress_panel(1))
+        self.assertIsNone(self.db.get_progress_panel(1))
 
 
 if __name__ == "__main__":

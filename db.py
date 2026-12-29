@@ -390,6 +390,7 @@ class Database:
                     guild_id INTEGER NOT NULL UNIQUE,
                     channel_id INTEGER NOT NULL,
                     mention_role_ids TEXT DEFAULT '',
+                    message TEXT DEFAULT '',
                     anchor_date TEXT NOT NULL,
                     send_time TEXT NOT NULL,
                     weekday INTEGER NOT NULL CHECK (weekday BETWEEN 0 AND 6),
@@ -398,8 +399,23 @@ class Database:
                     created_by INTEGER NOT NULL,
                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
+
+                CREATE TABLE IF NOT EXISTS progress_panels (
+                    guild_id INTEGER PRIMARY KEY,
+                    channel_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
                 """
             )
+            progress_sched_cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(progress_schedules)").fetchall()
+            }
+            if "message" not in progress_sched_cols:
+                conn.execute(
+                    "ALTER TABLE progress_schedules ADD COLUMN message TEXT DEFAULT ''"
+                )
 
     # ------------------------------------------------------------------
     # Meetings
@@ -1692,6 +1708,7 @@ class Database:
         weekday: int,
         next_run_at_utc: str,
         created_by: int,
+        message: str = "",
     ) -> dict:
         if not (0 <= weekday <= 6):
             raise ValueError(f"weekday must be between 0 and 6, got {weekday!r}")
@@ -1699,13 +1716,14 @@ class Database:
             conn.execute(
                 """
                 INSERT INTO progress_schedules (
-                    guild_id, channel_id, mention_role_ids, anchor_date,
+                    guild_id, channel_id, mention_role_ids, message, anchor_date,
                     send_time, weekday, next_run_at, active, created_by, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, CURRENT_TIMESTAMP)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, CURRENT_TIMESTAMP)
                 ON CONFLICT(guild_id) DO UPDATE SET
                     channel_id = excluded.channel_id,
                     mention_role_ids = excluded.mention_role_ids,
+                    message = excluded.message,
                     anchor_date = excluded.anchor_date,
                     send_time = excluded.send_time,
                     weekday = excluded.weekday,
@@ -1718,6 +1736,7 @@ class Database:
                     guild_id,
                     channel_id,
                     mention_role_ids,
+                    message.strip(),
                     anchor_date,
                     send_time,
                     weekday,
@@ -1771,6 +1790,51 @@ class Database:
                 (guild_id,),
             )
             return cur.rowcount > 0
+
+    def set_progress_panel(
+        self, guild_id: int, channel_id: int, message_id: int
+    ) -> dict:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO progress_panels (guild_id, channel_id, message_id, updated_at)
+                VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(guild_id) DO UPDATE SET
+                    channel_id = excluded.channel_id,
+                    message_id = excluded.message_id,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (guild_id, channel_id, message_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM progress_panels WHERE guild_id = ?",
+                (guild_id,),
+            ).fetchone()
+            assert row is not None
+            return dict(row)
+
+    def get_progress_panel(self, guild_id: int) -> Optional[dict]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM progress_panels WHERE guild_id = ?",
+                (guild_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def delete_progress_panel(self, guild_id: int) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM progress_panels WHERE guild_id = ?",
+                (guild_id,),
+            )
+            return cur.rowcount > 0
+
+    def list_progress_panels(self) -> list[dict]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM progress_panels ORDER BY guild_id ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
 
 
 
