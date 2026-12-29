@@ -5499,11 +5499,7 @@ def build_progress_embed(
             p_bar_prefix = _format_bar_prefix(
                 p_stats["done"], p_stats["total"], length=10
             )
-            p_label = (
-                f"<#{proj['project_id']}>"
-                if proj.get("project_id")
-                else f"**{proj['project_name']}**"
-            )
+            p_label = f"**{proj['project_name']}**"
             lines.append(
                 f"{p_label} — {p_bar_prefix}**{p_stats['pct']}%** "
                 f"({p_stats['done']}/{p_stats['total']})"
@@ -5570,19 +5566,43 @@ def _format_progress_schedule_summary(schedule: Optional[dict], guild_id: int) -
 
 async def _compile_guild_progress_async(guild_id: int) -> dict:
     task_lists_with_tasks = db.get_guild_task_lists_with_tasks(guild_id)
+    guild_lists: list[dict] = []
     for tl in task_lists_with_tasks:
         channel = await fetch_messageable(bot, int(tl["channel_id"]))
         if channel is None:
+            tl["project_id"] = None
+            tl["project_name"] = "Uncategorized"
+            guild_lists.append(tl)
             continue
+        channel_guild = getattr(channel, "guild", None)
+        if channel_guild is not None and int(channel_guild.id) != int(guild_id):
+            continue
+
+        # For threads, look up the parent channel to find its category.
+        base_channel = channel
         parent_id = getattr(channel, "parent_id", None)
-        parent = getattr(channel, "parent", None)
         if parent_id:
-            tl["project_id"] = int(parent_id)
-            tl["project_name"] = getattr(parent, "name", None) or str(parent_id)
+            parent = getattr(channel, "parent", None) or bot.get_channel(int(parent_id))
+            if parent is None:
+                try:
+                    parent = await bot.fetch_channel(int(parent_id))
+                except discord.DiscordException:
+                    parent = None
+            if parent is not None:
+                base_channel = parent
+
+        category_id = getattr(base_channel, "category_id", None)
+        category = getattr(base_channel, "category", None)
+        if category is None and category_id:
+            category = bot.get_channel(int(category_id))
+        if category_id:
+            tl["project_id"] = int(category_id)
+            tl["project_name"] = getattr(category, "name", None) or "Uncategorized"
         else:
-            tl["project_id"] = int(tl["channel_id"])
-            tl["project_name"] = getattr(channel, "name", None) or str(tl["channel_id"])
-    return compile_team_progress(task_lists_with_tasks, today=now_manila().date())
+            tl["project_id"] = None
+            tl["project_name"] = "Uncategorized"
+        guild_lists.append(tl)
+    return compile_team_progress(guild_lists, today=now_manila().date())
 
 
 def _build_weekly_ping_content(
