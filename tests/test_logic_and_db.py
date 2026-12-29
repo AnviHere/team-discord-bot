@@ -440,6 +440,68 @@ class DatabaseTests(unittest.TestCase):
         self.assertTrue(migrated.set_task_list_congrats_message(123, "Migrated congrats!"))
         self.assertEqual(migrated.get_task_list_congrats_message(123), "Migrated congrats!")
 
+    def test_task_list_type_lifecycle_and_migration(self) -> None:
+        self.assertEqual(self.db.get_task_list_type(888), "art")
+        self.assertIsNone(self.db.set_task_list_type(888, "dev"))
+
+        tl = self.db.get_or_create_task_list(
+            guild_id=1, channel_id=888, owner_user_id=77
+        )
+        self.assertEqual(tl["list_type"], "art")
+        self.assertEqual(self.db.get_task_list_type(888), "art")
+
+        updated = self.db.set_task_list_type(888, "dev")
+        self.assertIsNotNone(updated)
+        self.assertEqual(updated["list_type"], "dev")
+        self.assertEqual(self.db.get_task_list_type(888), "dev")
+
+        # get_or_create_task_list with explicit list_type updates existing list
+        reinit = self.db.get_or_create_task_list(
+            guild_id=1, channel_id=888, owner_user_id=77, list_type="art"
+        )
+        self.assertEqual(reinit["list_type"], "art")
+
+        # Invalid list_type raises ValueError
+        with self.assertRaises(ValueError):
+            self.db.set_task_list_type(888, "qa")
+
+        # Header rendering shows (Dev)/(Art) when passed, and omits when None
+        rendered_dev = render_task_list_message(77, [], list_type="dev")
+        rendered_art = render_task_list_message(77, [], list_type="art")
+        rendered_default = render_task_list_message(77, [])
+        self.assertIn("(Dev)", rendered_dev)
+        self.assertIn("(Art)", rendered_art)
+        self.assertNotIn("(Art)", rendered_default)
+        self.assertNotIn("(Dev)", rendered_default)
+
+        # Migration on a legacy task_lists table lacking list_type
+        legacy_path = Path(self.tmp.name) / "legacy_type.db"
+        conn = sqlite3.connect(legacy_path)
+        conn.execute(
+            """
+            CREATE TABLE task_lists (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL UNIQUE,
+                owner_user_id INTEGER NOT NULL,
+                bot_message_id INTEGER,
+                linked_user_message_id INTEGER,
+                last_rendered_hash TEXT,
+                congrats_message TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO task_lists (guild_id, channel_id, owner_user_id) VALUES (1, 321, 654)"
+        )
+        conn.commit()
+        conn.close()
+
+        migrated = Database(legacy_path)
+        self.assertEqual(migrated.get_task_list_type(321), "art")
+        self.assertEqual(migrated.set_task_list_type(321, "dev")["list_type"], "dev")
+
 
 if __name__ == "__main__":
     unittest.main()

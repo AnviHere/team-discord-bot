@@ -651,9 +651,13 @@ _PAGE_LABEL_RE = re.compile(r"Page\s+(\d+)\s*/\s*(\d+)")
 
 
 def _task_list_render_hash(
-    rendered: str, page: int, total_pages: int, total_tasks: int
+    rendered: str,
+    page: int,
+    total_pages: int,
+    total_tasks: int,
+    list_type: str = "art",
 ) -> str:
-    return _text_hash(f"{rendered}|p={page}/{total_pages}/{total_tasks}")
+    return _text_hash(f"{rendered}|p={page}/{total_pages}/{total_tasks}|t={list_type}")
 
 
 def _extract_page_from_message(message: Optional[discord.Message]) -> int:
@@ -736,7 +740,8 @@ class TeamBot(commands.Bot):
         self.agent_api: Optional[AgentAPIServer] = None
 
     async def setup_hook(self) -> None:
-        self.add_view(TaskListActionsView(page=2, total_pages=3))
+        self.add_view(TaskListActionsView(page=2, total_pages=3, list_type="art"))
+        self.add_view(TaskListActionsView(page=2, total_pages=3, list_type="dev"))
         self.add_view(MeetingPanelView())
         self.add_dynamic_items(
             SubmissionApproveButton,
@@ -978,21 +983,24 @@ async def sync_or_post_task_list_message(
         )
         current_page = clamp_page(requested_page, total_tasks, TASKS_PER_PAGE)
 
+        list_type = str(task_list.get("list_type") or "art")
         rendered = render_task_list_message(
             owner_user_id=task_list["owner_user_id"],
             tasks=tasks_rows,
             today=now_manila().date(),
             page=current_page,
             page_size=TASKS_PER_PAGE,
+            list_type=list_type,
         )
         rendered_hash = _task_list_render_hash(
-            rendered, current_page, total_pages, total_tasks
+            rendered, current_page, total_pages, total_tasks, list_type=list_type
         )
         view = TaskListActionsView(
             page=current_page,
             total_pages=total_pages,
             total_tasks=total_tasks,
             page_size=TASKS_PER_PAGE,
+            list_type=list_type,
         )
 
         if bump:
@@ -3523,9 +3531,10 @@ async def _execute_art_approve_to_dev(
             )
         return
 
+    list_type = db.get_task_list_type(int(reviewed["channel_id"]))
     transitioned = False
     task_id = reviewed.get("task_id")
-    if task_id is not None:
+    if task_id is not None and list_type == "art":
         task_row = db.get_task(int(task_id))
         if task_row and task_row["status"] != "done":
             db.update_task(int(task_id), status="done")
@@ -3556,7 +3565,12 @@ async def _execute_art_approve_to_dev(
 
     dev_target = await _post_dev_review_card(bot, reviewed)
 
-    done_suffix = " The task has been marked **Done** (🟩)." if transitioned else ""
+    if transitioned:
+        done_suffix = " The task has been marked **Done** (🟩)."
+    elif task_id is not None and list_type == "dev":
+        done_suffix = " The task remains open until a Dev admin marks it implemented."
+    else:
+        done_suffix = ""
     dev_info = (
         f" Sent to Dev Review ({dev_target})."
         if dev_target
@@ -3617,9 +3631,10 @@ async def _execute_art_handoff(
     reviewed = handoff_result["submission"]
     forwarded_task = handoff_result["forwarded_task"]
 
+    list_type = db.get_task_list_type(int(reviewed["channel_id"]))
     transitioned = False
     task_id = reviewed.get("task_id")
-    if task_id is not None:
+    if task_id is not None and list_type == "art":
         task_row = db.get_task(int(task_id))
         if task_row and task_row["status"] != "done":
             db.update_task(int(task_id), status="done")
@@ -4014,9 +4029,10 @@ class SubmissionImplementButton(
                     )
                 return
 
+            list_type = db.get_task_list_type(int(reviewed["channel_id"]))
             transitioned = False
             task_id = reviewed.get("task_id")
-            if task_id is not None:
+            if task_id is not None and list_type == "dev":
                 task_row = db.get_task(int(task_id))
                 if task_row and task_row["status"] != "done":
                     db.update_task(int(task_id), status="done")
@@ -4169,12 +4185,14 @@ class TaskListActionsView(discord.ui.View):
         total_pages: int = 1,
         total_tasks: int = 0,
         page_size: int = TASKS_PER_PAGE,
+        list_type: str = "art",
     ) -> None:
         super().__init__(timeout=None)
         self.page = max(1, page)
         self.total_pages = max(1, total_pages)
         self.total_tasks = max(0, total_tasks)
         self.page_size = max(1, page_size)
+        self.list_type = "dev" if list_type == "dev" else "art"
 
         if self.total_pages > 1:
             current_page = min(self.page, self.total_pages)
@@ -4219,6 +4237,57 @@ class TaskListActionsView(discord.ui.View):
             self.add_item(page_btn)
             self.add_item(next_btn)
 
+        add_btn = discord.ui.Button(
+            label="Add",
+            emoji="➕",
+            style=discord.ButtonStyle.primary,
+            custom_id="task_list:add",
+            row=1,
+        )
+        add_btn.callback = self._handle_add
+
+        update_btn = discord.ui.Button(
+            label="Update",
+            emoji="✏️",
+            style=discord.ButtonStyle.secondary,
+            custom_id="task_list:update",
+            row=1,
+        )
+        update_btn.callback = self._handle_update
+
+        if self.list_type == "dev":
+            action_btn = discord.ui.Button(
+                label="Complete",
+                emoji="✅",
+                style=discord.ButtonStyle.success,
+                custom_id="task_list:complete",
+                row=1,
+            )
+            action_btn.callback = self._handle_complete
+        else:
+            action_btn = discord.ui.Button(
+                label="Submit",
+                emoji="📤",
+                style=discord.ButtonStyle.success,
+                custom_id="task_list:submit",
+                row=1,
+            )
+            action_btn.callback = self._handle_submit
+
+        clear_btn = discord.ui.Button(
+            label="Clear",
+            emoji="🗑️",
+            style=discord.ButtonStyle.danger,
+            custom_id="task_list:clear",
+            row=1,
+        )
+        clear_btn.callback = self._handle_clear
+
+        self.add_item(add_btn)
+        self.add_item(update_btn)
+        self.add_item(action_btn)
+        self.add_item(clear_btn)
+
     def _make_page_callback(self, delta: int):
         async def _callback(interaction: discord.Interaction) -> None:
             await self._handle_page_change(interaction, delta)
@@ -4248,6 +4317,7 @@ class TaskListActionsView(discord.ui.View):
                 total_pages = get_total_pages(total_tasks, self.page_size)
                 current_page = _extract_page_from_message(interaction.message)
                 new_page = clamp_page(current_page + delta, total_tasks, self.page_size)
+                list_type = str(task_list.get("list_type") or "art")
 
                 content = render_task_list_message(
                     owner_user_id=task_list["owner_user_id"],
@@ -4255,16 +4325,18 @@ class TaskListActionsView(discord.ui.View):
                     today=now_manila().date(),
                     page=new_page,
                     page_size=self.page_size,
+                    list_type=list_type,
                 )
                 view = TaskListActionsView(
                     page=new_page,
                     total_pages=total_pages,
                     total_tasks=total_tasks,
                     page_size=self.page_size,
+                    list_type=list_type,
                 )
                 await interaction.response.edit_message(content=content, view=view)
                 rendered_hash = _task_list_render_hash(
-                    content, new_page, total_pages, total_tasks
+                    content, new_page, total_pages, total_tasks, list_type=list_type
                 )
                 db.update_task_list_hash(task_list["id"], rendered_hash)
         except Exception:
@@ -4278,16 +4350,7 @@ class TaskListActionsView(discord.ui.View):
                 "⚠️ Failed to change page. Please try again.",
             )
 
-    @discord.ui.button(
-        label="Add",
-        emoji="➕",
-        style=discord.ButtonStyle.primary,
-        custom_id="task_list:add",
-        row=1,
-    )
-    async def add_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
+    async def _handle_add(self, interaction: discord.Interaction) -> None:
         if not interaction.guild_id or not interaction.channel_id:
             return
         if not await _require_task_admin(interaction):
@@ -4304,16 +4367,7 @@ class TaskListActionsView(discord.ui.View):
             )
         )
 
-    @discord.ui.button(
-        label="Update",
-        emoji="✏️",
-        style=discord.ButtonStyle.secondary,
-        custom_id="task_list:update",
-        row=1,
-    )
-    async def update_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
+    async def _handle_update(self, interaction: discord.Interaction) -> None:
         if not interaction.channel_id:
             return
         if not await _require_task_admin(interaction):
@@ -4339,16 +4393,37 @@ class TaskListActionsView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(
-        label="Submit",
-        emoji="📤",
-        style=discord.ButtonStyle.success,
-        custom_id="task_list:submit",
-        row=1,
-    )
-    async def submit_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
+    async def _handle_complete(self, interaction: discord.Interaction) -> None:
+        if not interaction.channel_id:
+            await interaction.response.send_message(
+                "This button can only be used inside a server channel or thread.",
+                ephemeral=True,
+            )
+            return
+        task_list = db.get_task_list_by_channel(interaction.channel_id)
+        if not task_list:
+            await interaction.response.send_message(
+                "No task list found in this thread.", ephemeral=True
+            )
+            return
+        open_tasks = [
+            t for t in db.get_tasks_for_list(task_list["id"]) if t["status"] != "done"
+        ]
+        if not open_tasks:
+            await interaction.response.send_message(
+                "All tasks in this thread are already done!", ephemeral=True
+            )
+            return
+        content = "Select 1 or more tasks to mark as done:"
+        if len(open_tasks) > 25:
+            content += f"\n⚠️ Showing only the first **25** of **{len(open_tasks)}** open tasks (Discord dropdown limit)."
+        await interaction.response.send_message(
+            content,
+            view=BatchDoneView(interaction.channel_id, open_tasks),
+            ephemeral=True,
+        )
+
+    async def _handle_submit(self, interaction: discord.Interaction) -> None:
         if not interaction.guild_id or not interaction.channel_id:
             await interaction.response.send_message(
                 "This button can only be used inside a server channel or thread.",
@@ -4359,6 +4434,12 @@ class TaskListActionsView(discord.ui.View):
         if not task_list:
             await interaction.response.send_message(
                 "No task list found in this thread.", ephemeral=True
+            )
+            return
+        if str(task_list.get("list_type") or "art") == "dev":
+            await interaction.response.send_message(
+                "Dev task lists don't use submissions — use the **Complete** button or `/task done` instead.",
+                ephemeral=True,
             )
             return
         open_tasks = [
@@ -4383,16 +4464,7 @@ class TaskListActionsView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(
-        label="Clear",
-        emoji="🗑️",
-        style=discord.ButtonStyle.danger,
-        custom_id="task_list:clear",
-        row=1,
-    )
-    async def clear_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
+    async def _handle_clear(self, interaction: discord.Interaction) -> None:
         if not interaction.channel_id:
             return
         if not await _require_task_admin(interaction):
@@ -4419,6 +4491,12 @@ class TaskListActionsView(discord.ui.View):
 # ======================================================================
 # /task commands (designed for per-person threads)
 # ======================================================================
+TASK_LIST_TYPE_CHOICES = [
+    app_commands.Choice(name="Art", value="art"),
+    app_commands.Choice(name="Dev", value="dev"),
+]
+
+
 class TaskGroup(app_commands.Group):
     def __init__(self) -> None:
         super().__init__(
@@ -4430,11 +4508,16 @@ class TaskGroup(app_commands.Group):
         name="init",
         description="Start or refresh the task list message in this thread.",
     )
-    @app_commands.describe(owner="Team member who owns this thread's tasks")
+    @app_commands.describe(
+        owner="Team member who owns this thread's tasks",
+        list_type="Task list type: Art (uses Submit, done on Art approval) or Dev (uses Complete, done on Dev approval)",
+    )
+    @app_commands.choices(list_type=TASK_LIST_TYPE_CHOICES)
     async def init_list(
         self,
         interaction: discord.Interaction,
         owner: Optional[discord.Member] = None,
+        list_type: Optional[app_commands.Choice[str]] = None,
     ) -> None:
         if not interaction.guild_id or not interaction.channel_id:
             await interaction.response.send_message(
@@ -4447,11 +4530,13 @@ class TaskGroup(app_commands.Group):
         await interaction.response.defer(ephemeral=True)
         try:
             owner_id = owner.id if owner else interaction.user.id
-            db.get_or_create_task_list(
+            created = db.get_or_create_task_list(
                 guild_id=interaction.guild_id,
                 channel_id=interaction.channel_id,
                 owner_user_id=owner_id,
+                list_type=list_type.value if list_type else None,
             )
+            resolved_type = str(created.get("list_type") or "art")
             updated = await sync_or_post_task_list_message(bot, interaction.channel_id)
             if updated is None:
                 await interaction.followup.send(
@@ -4460,13 +4545,73 @@ class TaskGroup(app_commands.Group):
                 )
                 return
             await interaction.followup.send(
-                f"✅ Task list ready for <@{owner_id}> in this thread.", ephemeral=True
+                f"✅ Task list ready for <@{owner_id}> in this thread (`{resolved_type.upper()}`).",
+                ephemeral=True,
             )
         except Exception:
             logger.exception("Error in /task init for channel %s", interaction.channel_id)
             await _send_interaction_error(
                 interaction,
                 "⚠️ Failed to initialize task list. Please try again.",
+            )
+
+    @app_commands.command(
+        name="type",
+        description="Set whether this thread's task list is for Art or Dev.",
+    )
+    @app_commands.describe(
+        list_type="Art (Submit button, done on Art approval) or Dev (Complete button, done on Dev approval)"
+    )
+    @app_commands.choices(list_type=TASK_LIST_TYPE_CHOICES)
+    async def set_list_type(
+        self,
+        interaction: discord.Interaction,
+        list_type: app_commands.Choice[str],
+    ) -> None:
+        if not interaction.guild_id or not interaction.channel_id:
+            await interaction.response.send_message(
+                "This command can only be used inside a server.", ephemeral=True
+            )
+            return
+        if not await _require_task_admin(interaction):
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            updated_row = db.set_task_list_type(interaction.channel_id, list_type.value)
+            if not updated_row:
+                await interaction.followup.send(
+                    "No task list found in this thread. Use `/task init` first.",
+                    ephemeral=True,
+                )
+                return
+            updated_msg = await sync_or_post_task_list_message(
+                bot, interaction.channel_id
+            )
+            if list_type.value == "dev":
+                details = (
+                    "The action button is now **Complete** (no submissions), and any task linked to a submission "
+                    "will only be marked done when a **Dev** admin approves it."
+                )
+            else:
+                details = (
+                    "The action button is now **Submit**, and tasks will be marked done "
+                    "when an **Art** admin approves their submission."
+                )
+            warn = (
+                ""
+                if updated_msg is not None
+                else "\n⚠️ Failed to refresh the task list message; try `/task sync`."
+            )
+            await interaction.followup.send(
+                f"✅ Task list set to **{list_type.name}**. {details}{warn}",
+                ephemeral=True,
+            )
+        except Exception:
+            logger.exception("Error in /task type for channel %s", interaction.channel_id)
+            await _send_interaction_error(
+                interaction,
+                "⚠️ Failed to update task list type. Please try again.",
             )
 
     @app_commands.command(
@@ -4595,6 +4740,12 @@ class TaskGroup(app_commands.Group):
         if not task_list:
             await interaction.response.send_message(
                 "No task list found in this thread.", ephemeral=True
+            )
+            return
+        if str(task_list.get("list_type") or "art") == "dev":
+            await interaction.response.send_message(
+                "Dev task lists don't use submissions — use the **Complete** button or `/task done` instead.",
+                ephemeral=True,
             )
             return
         task_row = db.get_task(task)

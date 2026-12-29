@@ -85,6 +85,7 @@ class Database:
                     linked_user_message_id INTEGER,
                     last_rendered_hash TEXT,
                     congrats_message TEXT,
+                    list_type TEXT NOT NULL DEFAULT 'art' CHECK (list_type IN ('art', 'dev')),
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
 
@@ -145,6 +146,10 @@ class Database:
             if "congrats_message" not in task_list_cols:
                 conn.execute(
                     "ALTER TABLE task_lists ADD COLUMN congrats_message TEXT"
+                )
+            if "list_type" not in task_list_cols:
+                conn.execute(
+                    "ALTER TABLE task_lists ADD COLUMN list_type TEXT NOT NULL DEFAULT 'art'"
                 )
             conn.executescript(
                 """
@@ -486,26 +491,66 @@ class Database:
         guild_id: int,
         channel_id: int,
         owner_user_id: int,
+        list_type: Optional[str] = None,
     ) -> dict:
+        validated_type = (
+            _validate_admin_role(list_type) if list_type is not None else None
+        )
         with self.connect() as conn:
             row = conn.execute(
                 "SELECT * FROM task_lists WHERE channel_id = ?",
                 (channel_id,),
             ).fetchone()
             if row:
+                if validated_type is not None and row["list_type"] != validated_type:
+                    conn.execute(
+                        "UPDATE task_lists SET list_type = ? WHERE id = ?",
+                        (validated_type, row["id"]),
+                    )
+                    row = conn.execute(
+                        "SELECT * FROM task_lists WHERE id = ?",
+                        (row["id"],),
+                    ).fetchone()
                 return dict(row)
             cur = conn.execute(
                 """
-                INSERT INTO task_lists (guild_id, channel_id, owner_user_id)
-                VALUES (?, ?, ?)
+                INSERT INTO task_lists (guild_id, channel_id, owner_user_id, list_type)
+                VALUES (?, ?, ?, ?)
                 """,
-                (guild_id, channel_id, owner_user_id),
+                (guild_id, channel_id, owner_user_id, validated_type or "art"),
             )
             created = conn.execute(
                 "SELECT * FROM task_lists WHERE id = ?",
                 (cur.lastrowid,),
             ).fetchone()
             return dict(created)
+
+    def get_task_list_type(self, channel_id: int) -> str:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT list_type FROM task_lists WHERE channel_id = ?",
+                (channel_id,),
+            ).fetchone()
+            if not row or not row["list_type"]:
+                return "art"
+            return str(row["list_type"])
+
+    def set_task_list_type(
+        self, channel_id: int, list_type: str
+    ) -> Optional[dict]:
+        validated = _validate_admin_role(list_type)
+        with self.connect() as conn:
+            cur = conn.execute(
+                "UPDATE task_lists SET list_type = ? WHERE channel_id = ?",
+                (validated, channel_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT * FROM task_lists WHERE channel_id = ?",
+                (channel_id,),
+            ).fetchone()
+            return dict(row) if row else None
 
     def get_task_list_by_channel(self, channel_id: int) -> Optional[dict]:
         with self.connect() as conn:

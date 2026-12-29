@@ -220,6 +220,7 @@ def render_task_list_message(
     *,
     page: Optional[int] = None,
     page_size: int = TASKS_PER_PAGE,
+    list_type: Optional[str] = None,
 ) -> str:
     """Render the full task list message including the legend and separator."""
     today = today or now_manila().date()
@@ -228,8 +229,14 @@ def render_task_list_message(
         start = (clamped - 1) * page_size
         tasks = tasks[start : start + page_size]
 
+    type_suffix = ""
+    if list_type == "dev":
+        type_suffix = " (Dev)"
+    elif list_type == "art":
+        type_suffix = " (Art)"
+
     header_lines = [
-        f"📋 **Task List for <@{owner_user_id}>**",
+        f"📋 **Task List for <@{owner_user_id}>**{type_suffix}",
         STATUS_LEGEND,
         LEGEND_SEPARATOR,
     ]
