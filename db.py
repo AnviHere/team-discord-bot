@@ -384,6 +384,20 @@ class Database:
 
                 CREATE INDEX IF NOT EXISTS idx_task_blockers_blocking
                     ON task_blockers(blocking_task_id);
+
+                CREATE TABLE IF NOT EXISTS progress_schedules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL UNIQUE,
+                    channel_id INTEGER NOT NULL,
+                    mention_role_ids TEXT DEFAULT '',
+                    anchor_date TEXT NOT NULL,
+                    send_time TEXT NOT NULL,
+                    weekday INTEGER NOT NULL CHECK (weekday BETWEEN 0 AND 6),
+                    next_run_at TEXT NOT NULL,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    created_by INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
                 """
             )
 
@@ -1626,5 +1640,137 @@ class Database:
                     (task_id, task_id, status),
                 ).fetchall()
             return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Team Progress & Weekly Progress Schedules
+    # ------------------------------------------------------------------
+    def get_guild_task_lists_with_tasks(self, guild_id: int) -> list[dict]:
+        """Return all task lists for a guild with each list's tasks attached."""
+        with self.connect() as conn:
+            tl_rows = conn.execute(
+                "SELECT * FROM task_lists WHERE guild_id = ? ORDER BY id ASC",
+                (guild_id,),
+            ).fetchall()
+            task_lists = [dict(r) for r in tl_rows]
+            if not task_lists:
+                return []
+
+            task_rows = conn.execute(
+                """
+                SELECT t.*
+                FROM tasks t
+                JOIN task_lists tl ON t.task_list_id = tl.id
+                WHERE tl.guild_id = ?
+                ORDER BY t.task_list_id ASC,
+                         CASE t.status
+                             WHEN 'done' THEN 1
+                             ELSE 0
+                         END,
+                         COALESCE(t.deadline, '9999-12-31'),
+                         t.id ASC
+                """,
+                (guild_id,),
+            ).fetchall()
+
+            tasks_by_list: dict[int, list[dict]] = {}
+            for row in task_rows:
+                item = dict(row)
+                tasks_by_list.setdefault(item["task_list_id"], []).append(item)
+
+            for tl in task_lists:
+                tl["tasks"] = tasks_by_list.get(tl["id"], [])
+            return task_lists
+
+    def upsert_progress_schedule(
+        self,
+        *,
+        guild_id: int,
+        channel_id: int,
+        mention_role_ids: str,
+        anchor_date: str,
+        send_time: str,
+        weekday: int,
+        next_run_at_utc: str,
+        created_by: int,
+    ) -> dict:
+        if not (0 <= weekday <= 6):
+            raise ValueError(f"weekday must be between 0 and 6, got {weekday!r}")
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO progress_schedules (
+                    guild_id, channel_id, mention_role_ids, anchor_date,
+                    send_time, weekday, next_run_at, active, created_by, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(guild_id) DO UPDATE SET
+                    channel_id = excluded.channel_id,
+                    mention_role_ids = excluded.mention_role_ids,
+                    anchor_date = excluded.anchor_date,
+                    send_time = excluded.send_time,
+                    weekday = excluded.weekday,
+                    next_run_at = excluded.next_run_at,
+                    active = 1,
+                    created_by = excluded.created_by,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    guild_id,
+                    channel_id,
+                    mention_role_ids,
+                    anchor_date,
+                    send_time,
+                    weekday,
+                    next_run_at_utc,
+                    created_by,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM progress_schedules WHERE guild_id = ?",
+                (guild_id,),
+            ).fetchone()
+            assert row is not None
+            return dict(row)
+
+    def get_progress_schedule(self, guild_id: int) -> Optional[dict]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM progress_schedules WHERE guild_id = ?",
+                (guild_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_active_progress_schedules(self) -> list[dict]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM progress_schedules WHERE active = 1 ORDER BY id ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def advance_progress_schedule(
+        self, guild_id: int, next_run_at_utc: str
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE progress_schedules
+                SET next_run_at = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE guild_id = ?
+                """,
+                (next_run_at_utc, guild_id),
+            )
+
+    def stop_progress_schedule(self, guild_id: int) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE progress_schedules
+                SET active = 0, updated_at = CURRENT_TIMESTAMP
+                WHERE guild_id = ? AND active = 1
+                """,
+                (guild_id,),
+            )
+            return cur.rowcount > 0
+
 
 

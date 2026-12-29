@@ -474,3 +474,120 @@ def match_batch_attachments(
             "attach 1 shared image or select up to 10 tasks per message."
         )
     return ([], "error", msg)
+
+
+PROGRESS_ENTRIES_PER_PAGE = 8
+
+WEEKDAY_NAMES = (
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+)
+
+
+def render_progress_bar(done: int, total: int, length: int = 10) -> str:
+    """Render a fixed-width monospace progress bar using filled/empty blocks."""
+    if length <= 0:
+        raise ValueError("length must be positive.")
+    if total <= 0:
+        return "░" * length
+    clamped_done = max(0, min(done, total))
+    filled = round((clamped_done / total) * length)
+    filled = max(0, min(filled, length))
+    return ("█" * filled) + ("░" * (length - filled))
+
+
+def compute_progress_stats(
+    tasks: list[dict], today: Optional[date] = None
+) -> dict:
+    """Compute completion counts, overdue count, and percentage for a task list."""
+    today = today or now_manila().date()
+    total = len(tasks)
+    done = 0
+    in_progress = 0
+    blocked = 0
+    todo = 0
+    overdue = 0
+
+    for task in tasks:
+        status = str(task.get("status") or "todo")
+        if status == "done":
+            done += 1
+        elif status == "in_progress":
+            in_progress += 1
+        elif status == "blocked":
+            blocked += 1
+        else:
+            todo += 1
+
+        if status != "done" and task.get("deadline"):
+            try:
+                if date.fromisoformat(str(task["deadline"])) < today:
+                    overdue += 1
+            except ValueError:
+                pass
+
+    pct = round((done / total) * 100) if total > 0 else 0
+    return {
+        "total": total,
+        "done": done,
+        "in_progress": in_progress,
+        "blocked": blocked,
+        "todo": todo,
+        "overdue": overdue,
+        "pct": pct,
+    }
+
+
+def compile_team_progress(
+    task_lists_with_tasks: list[dict], today: Optional[date] = None
+) -> dict:
+    """Compile per-thread progress entries and overall team totals."""
+    today = today or now_manila().date()
+    entries: list[dict] = []
+    all_tasks: list[dict] = []
+
+    for tl in task_lists_with_tasks:
+        tasks = list(tl.get("tasks") or [])
+        all_tasks.extend(tasks)
+        stats = compute_progress_stats(tasks, today=today)
+        entries.append(
+            {
+                "task_list_id": tl["id"],
+                "channel_id": tl["channel_id"],
+                "owner_user_id": tl["owner_user_id"],
+                "list_type": tl.get("list_type") or "art",
+                "stats": stats,
+            }
+        )
+
+    entries.sort(
+        key=lambda e: (
+            -e["stats"]["pct"],
+            -e["stats"]["total"],
+            int(e["owner_user_id"]),
+            int(e["task_list_id"]),
+        )
+    )
+    overall = compute_progress_stats(all_tasks, today=today)
+    return {
+        "entries": entries,
+        "overall": overall,
+    }
+
+
+def compute_next_weekly_run(
+    anchor_dt: datetime, now: Optional[datetime] = None
+) -> datetime:
+    """Ensure a weekly schedule anchor datetime is strictly in the future (Asia/Manila)."""
+    current = now if now is not None else now_manila()
+    candidate = anchor_dt.astimezone(MANILA_TZ)
+    current_manila = current.astimezone(MANILA_TZ)
+    while candidate <= current_manila:
+        candidate = advance_recurring_datetime(candidate, "weekly")
+    return candidate
+

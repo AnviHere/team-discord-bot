@@ -28,9 +28,13 @@ from drive_service import (
 from logic import (
     DISCORD_MAX_MESSAGE_LENGTH,
     MANILA_TZ,
+    PROGRESS_ENTRIES_PER_PAGE,
     TASKS_PER_PAGE,
+    WEEKDAY_NAMES,
     advance_recurring_datetime,
     clamp_page,
+    compile_team_progress,
+    compute_next_weekly_run,
     format_display_date,
     format_role_mentions,
     from_utc_iso_to_manila,
@@ -41,6 +45,7 @@ from logic import (
     parse_deadline_date,
     parse_manila_datetime,
     parse_user_task_message,
+    render_progress_bar,
     render_task_list_message,
     to_utc_iso,
 )
@@ -743,6 +748,7 @@ class TeamBot(commands.Bot):
         self.add_view(TaskListActionsView(page=2, total_pages=3, list_type="art"))
         self.add_view(TaskListActionsView(page=2, total_pages=3, list_type="dev"))
         self.add_view(MeetingPanelView())
+        self.add_view(ProgressPanelView())
         self.add_dynamic_items(
             SubmissionApproveButton,
             SubmissionReviseButton,
@@ -755,6 +761,7 @@ class TeamBot(commands.Bot):
         self.tree.add_command(TaskGroup())
         self.tree.add_command(CongratulateGroup())
         self.tree.add_command(AdminGroup())
+        self.tree.add_command(ProgressGroup())
         await self.tree.sync()
 
         agent_port_raw = os.getenv("AGENT_API_PORT", "").strip()
@@ -819,6 +826,7 @@ class TeamBot(commands.Bot):
         meeting_scheduler_loop.start()
         task_deadline_ping_loop.start()
         task_list_refresh_loop.start()
+        weekly_progress_loop.start()
         logger.info("Slash commands synced and background loops started.")
 
     async def refresh_submission_notification(
@@ -5401,6 +5409,720 @@ class CongratulateGroup(
 
 
 # ======================================================================
+# Team Progress Report & Weekly Auto-Ping
+# ======================================================================
+def _format_progress_entry_block(entry: dict) -> str:
+    stats = entry["stats"]
+    list_type = (entry.get("list_type") or "art").capitalize()
+    bar = render_progress_bar(stats["done"], stats["total"])
+    header = f"<@{entry['owner_user_id']}> • <#{entry['channel_id']}> ({list_type})"
+    if stats["total"] == 0:
+        return f"{header}\n`{bar}` **0%** (0/0) • _No tasks yet_"
+
+    details: list[str] = []
+    if stats["in_progress"]:
+        details.append(f"🟨 {stats['in_progress']}")
+    if stats["blocked"]:
+        details.append(f"🟪 {stats['blocked']}")
+    if stats["todo"]:
+        details.append(f"🟦 {stats['todo']}")
+    if stats["overdue"]:
+        details.append(f"💀 {stats['overdue']} overdue")
+    detail_suffix = f" • {' · '.join(details)}" if details else ""
+    return (
+        f"{header}\n"
+        f"`{bar}` **{stats['pct']}%** ({stats['done']}/{stats['total']}){detail_suffix}"
+    )
+
+
+def build_progress_embed(
+    guild_name: str,
+    entries: list[dict],
+    overall: dict,
+    *,
+    page: int = 1,
+    page_size: int = PROGRESS_ENTRIES_PER_PAGE,
+    now_dt: Optional[Any] = None,
+) -> discord.Embed:
+    """Build a Discord embed displaying team and per-thread task progress."""
+    current = now_dt if now_dt is not None else now_manila()
+    total_pages = get_total_pages(len(entries), page_size)
+    clamped = clamp_page(page, len(entries), page_size)
+    start = (clamped - 1) * page_size
+    page_entries = entries[start : start + page_size]
+
+    pct = overall["pct"]
+    if pct >= 80:
+        color = discord.Color.green()
+    elif pct >= 40:
+        color = discord.Color.gold()
+    else:
+        color = discord.Color.blue()
+
+    title = "📊 Team Task Progress"
+    if total_pages > 1:
+        title = f"{title} (Page {clamped}/{total_pages})"
+
+    overall_bar = render_progress_bar(overall["done"], overall["total"], length=12)
+    lines = [
+        f"**Overall Team Progress** ({len(entries)} thread{'s' if len(entries) != 1 else ''})",
+        f"`{overall_bar}` **{pct}%** ({overall['done']}/{overall['total']} done)",
+        (
+            f"🟨 In Progress: **{overall['in_progress']}** · "
+            f"🟪 Blocked: **{overall['blocked']}** · "
+            f"🟦 To Do: **{overall['todo']}** · "
+            f"💀 Overdue: **{overall['overdue']}**"
+        ),
+        "────────────────────",
+    ]
+
+    if not entries:
+        lines.append("_No task list threads found in this server yet. Use `/task init` in a thread._")
+    else:
+        for entry in page_entries:
+            lines.append(_format_progress_entry_block(entry))
+
+    description = "\n".join(lines)
+    if len(description) > 4096:
+        description = description[:4095] + "…"
+
+    embed = discord.Embed(
+        title=title,
+        description=description,
+        color=color,
+        timestamp=current,
+    )
+    embed.set_footer(
+        text=f"{guild_name} • {current.strftime('%m/%d/%y %I:%M %p')} PHT"
+    )
+    return embed
+
+
+def build_progress_embeds_for_auto(
+    guild_name: str,
+    entries: list[dict],
+    overall: dict,
+    *,
+    page_size: int = PROGRESS_ENTRIES_PER_PAGE,
+    now_dt: Optional[Any] = None,
+) -> list[discord.Embed]:
+    """Build up to 10 embeds covering all task list threads for scheduled reports."""
+    current = now_dt if now_dt is not None else now_manila()
+    total_pages = min(10, get_total_pages(len(entries), page_size))
+    return [
+        build_progress_embed(
+            guild_name,
+            entries,
+            overall,
+            page=p,
+            page_size=page_size,
+            now_dt=current,
+        )
+        for p in range(1, total_pages + 1)
+    ]
+
+
+def _format_progress_schedule_summary(schedule: Optional[dict], guild_id: int) -> str:
+    if not schedule or not schedule.get("active"):
+        return "_No active weekly progress report schedule._"
+    next_dt = from_utc_iso_to_manila(schedule["next_run_at"])
+    unix_ts = int(next_dt.timestamp())
+    weekday_name = WEEKDAY_NAMES[int(schedule["weekday"]) % 7]
+    mentions = format_role_mentions(schedule.get("mention_role_ids"), guild_id)
+    return (
+        f"• **Status:** Active\n"
+        f"• **Schedule:** Every **{weekday_name}** at `{schedule['send_time']} PHT`\n"
+        f"• **Channel:** <#{schedule['channel_id']}>\n"
+        f"• **Ping Role(s):** {mentions}\n"
+        f"• **Next Report:** `{next_dt.strftime('%m/%d/%y %I:%M %p')} PHT` (<t:{unix_ts}:R>)"
+    )
+
+
+def _compile_guild_progress(guild_id: int) -> dict:
+    task_lists_with_tasks = db.get_guild_task_lists_with_tasks(guild_id)
+    return compile_team_progress(task_lists_with_tasks, today=now_manila().date())
+
+
+class ProgressReportView(discord.ui.View):
+    """Interactive view with pagination, refresh, and weekly setup trigger."""
+
+    def __init__(self, guild_id: int, page: int = 1, total_pages: int = 1) -> None:
+        super().__init__(timeout=300)
+        self.guild_id = guild_id
+        self.page = clamp_page(page, max(1, total_pages), 1)
+        self.total_pages = max(1, total_pages)
+        self._sync_button_states()
+
+    def _sync_button_states(self) -> None:
+        show_nav = self.total_pages > 1
+        self.prev_btn.disabled = not show_nav or self.page <= 1
+        self.next_btn.disabled = not show_nav or self.page >= self.total_pages
+
+    async def _refresh_embed(self, interaction: discord.Interaction) -> None:
+        compiled = _compile_guild_progress(self.guild_id)
+        entries = compiled["entries"]
+        overall = compiled["overall"]
+        self.total_pages = get_total_pages(len(entries), PROGRESS_ENTRIES_PER_PAGE)
+        self.page = clamp_page(self.page, len(entries), PROGRESS_ENTRIES_PER_PAGE)
+        self._sync_button_states()
+        guild_name = interaction.guild.name if interaction.guild else "Server"
+        embed = build_progress_embed(
+            guild_name,
+            entries,
+            overall,
+            page=self.page,
+            page_size=PROGRESS_ENTRIES_PER_PAGE,
+        )
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    @discord.ui.button(
+        label="Prev",
+        emoji="◀️",
+        style=discord.ButtonStyle.secondary,
+    )
+    async def prev_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        self.page = max(1, self.page - 1)
+        await self._refresh_embed(interaction)
+
+    @discord.ui.button(
+        label="Next",
+        emoji="▶️",
+        style=discord.ButtonStyle.secondary,
+    )
+    async def next_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        self.page = min(self.total_pages, self.page + 1)
+        await self._refresh_embed(interaction)
+
+    @discord.ui.button(
+        label="Refresh",
+        emoji="🔄",
+        style=discord.ButtonStyle.primary,
+    )
+    async def refresh_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await self._refresh_embed(interaction)
+
+    @discord.ui.button(
+        label="Weekly Setup",
+        emoji="⏰",
+        style=discord.ButtonStyle.secondary,
+    )
+    async def setup_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await _require_task_admin(interaction):
+            return
+        assert interaction.guild_id is not None and interaction.channel_id is not None
+        schedule = db.get_progress_schedule(interaction.guild_id)
+        summary = _format_progress_schedule_summary(schedule, interaction.guild_id)
+        view = WeeklyProgressSetupView(
+            interaction.guild_id,
+            default_channel_id=interaction.channel_id,
+            existing_schedule=schedule,
+        )
+        await interaction.response.send_message(
+            f"⏰ **Weekly Team Progress Report Setup**\n{summary}\n\n"
+            "1. Select the role(s) to ping weekly.\n"
+            "2. Select the target channel (optional, defaults to this channel).\n"
+            "3. Click **Set Date & Time** to save the weekly schedule.",
+            view=view,
+            ephemeral=True,
+        )
+
+
+class ProgressPingRoleSelect(discord.ui.RoleSelect):
+    def __init__(self) -> None:
+        super().__init__(
+            placeholder="Select role(s) to ping...",
+            min_values=1,
+            max_values=5,
+            row=0,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        assert isinstance(self.view, ProgressPingRoleView)
+        self.view.mention_role_ids = ",".join(str(r.id) for r in self.values)
+        await interaction.response.defer()
+
+
+class ProgressPingChannelSelect(discord.ui.ChannelSelect):
+    def __init__(self) -> None:
+        super().__init__(
+            placeholder="Target channel (defaults to current)...",
+            channel_types=[discord.ChannelType.text, discord.ChannelType.news],
+            min_values=1,
+            max_values=1,
+            row=1,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        assert isinstance(self.view, ProgressPingRoleView)
+        self.view.target_channel_id = self.values[0].id
+        await interaction.response.defer()
+
+
+class ProgressPingRoleView(discord.ui.View):
+    def __init__(self, guild_id: int, default_channel_id: int) -> None:
+        super().__init__(timeout=180)
+        self.guild_id = guild_id
+        self.target_channel_id = default_channel_id
+        self.mention_role_ids: Optional[str] = None
+        self.add_item(ProgressPingRoleSelect())
+        self.add_item(ProgressPingChannelSelect())
+
+    @discord.ui.button(
+        label="Post & Ping Now",
+        emoji="📣",
+        style=discord.ButtonStyle.success,
+        row=2,
+    )
+    async def post_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await _require_task_admin(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        target = await fetch_messageable(bot, self.target_channel_id)
+        if target is None:
+            await interaction.followup.send(
+                "Could not access the selected channel.", ephemeral=True
+            )
+            return
+        compiled = _compile_guild_progress(self.guild_id)
+        guild_name = interaction.guild.name if interaction.guild else "Server"
+        embeds = build_progress_embeds_for_auto(
+            guild_name, compiled["entries"], compiled["overall"]
+        )
+        content = ""
+        if self.mention_role_ids:
+            mentions = format_role_mentions(self.mention_role_ids, self.guild_id)
+            content = f"{mentions} 📊 **Team Task Progress Update**"
+        await target.send(
+            content=content or None,
+            embeds=embeds,
+            allowed_mentions=discord.AllowedMentions(everyone=True, roles=True),
+        )
+        await interaction.followup.send(
+            f"✅ Posted team progress report in <#{self.target_channel_id}>.",
+            ephemeral=True,
+        )
+
+
+class WeeklyProgressScheduleModal(
+    discord.ui.Modal, title="Set Weekly Progress Date & Time"
+):
+    date_input = discord.ui.TextInput(
+        label="Start Date (MM/DD or MM/DD/YY, PHT)",
+        placeholder="e.g. 01/04/27 (sets the weekly weekday)",
+        max_length=16,
+    )
+    time_input = discord.ui.TextInput(
+        label="Time (HH:MM 24-hour, PHT)",
+        placeholder="e.g. 09:00 or 17:30",
+        max_length=5,
+    )
+
+    def __init__(
+        self,
+        guild_id: int,
+        channel_id: int,
+        mention_role_ids: str,
+    ) -> None:
+        super().__init__()
+        self.guild_id = guild_id
+        self.channel_id = channel_id
+        self.mention_role_ids = mention_role_ids
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        try:
+            anchor_dt = parse_manila_datetime(
+                str(self.date_input.value), str(self.time_input.value)
+            )
+        except ValueError as exc:
+            await interaction.response.send_message(
+                f"❌ Invalid date/time: {exc}", ephemeral=True
+            )
+            return
+
+        next_dt = compute_next_weekly_run(anchor_dt)
+        weekday = next_dt.weekday()
+        send_time_str = next_dt.strftime("%H:%M")
+        anchor_date_str = anchor_dt.date().isoformat()
+
+        saved = db.upsert_progress_schedule(
+            guild_id=self.guild_id,
+            channel_id=self.channel_id,
+            mention_role_ids=self.mention_role_ids,
+            anchor_date=anchor_date_str,
+            send_time=send_time_str,
+            weekday=weekday,
+            next_run_at_utc=to_utc_iso(next_dt),
+            created_by=interaction.user.id,
+        )
+        summary = _format_progress_schedule_summary(saved, self.guild_id)
+        await interaction.response.send_message(
+            f"✅ **Weekly progress report saved!**\n{summary}",
+            ephemeral=True,
+        )
+
+
+class WeeklyProgressRoleSelect(discord.ui.RoleSelect):
+    def __init__(self) -> None:
+        super().__init__(
+            placeholder="Step 1: Select role(s) to ping weekly...",
+            min_values=1,
+            max_values=5,
+            row=0,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        assert isinstance(self.view, WeeklyProgressSetupView)
+        self.view.mention_role_ids = ",".join(str(r.id) for r in self.values)
+        await interaction.response.defer()
+
+
+class WeeklyProgressChannelSelect(discord.ui.ChannelSelect):
+    def __init__(self) -> None:
+        super().__init__(
+            placeholder="Step 2: Channel (defaults to current channel)...",
+            channel_types=[discord.ChannelType.text, discord.ChannelType.news],
+            min_values=1,
+            max_values=1,
+            row=1,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        assert isinstance(self.view, WeeklyProgressSetupView)
+        self.view.channel_id = self.values[0].id
+        await interaction.response.defer()
+
+
+class WeeklyProgressSetupView(discord.ui.View):
+    def __init__(
+        self,
+        guild_id: int,
+        default_channel_id: int,
+        existing_schedule: Optional[dict] = None,
+    ) -> None:
+        super().__init__(timeout=180)
+        self.guild_id = guild_id
+        self.channel_id = (
+            int(existing_schedule["channel_id"])
+            if existing_schedule and existing_schedule.get("channel_id")
+            else default_channel_id
+        )
+        self.mention_role_ids: Optional[str] = (
+            existing_schedule.get("mention_role_ids")
+            if existing_schedule and existing_schedule.get("active")
+            else None
+        )
+        self.add_item(WeeklyProgressRoleSelect())
+        self.add_item(WeeklyProgressChannelSelect())
+        self.stop_btn.disabled = not (existing_schedule and existing_schedule.get("active"))
+
+    @discord.ui.button(
+        label="Set Date & Time",
+        emoji="📅",
+        style=discord.ButtonStyle.primary,
+        row=2,
+    )
+    async def set_datetime_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await _require_task_admin(interaction):
+            return
+        if not self.mention_role_ids:
+            await interaction.response.send_message(
+                "Please select at least 1 role to ping in step 1 first.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_modal(
+            WeeklyProgressScheduleModal(
+                self.guild_id,
+                self.channel_id,
+                mention_role_ids=self.mention_role_ids,
+            )
+        )
+
+    @discord.ui.button(
+        label="Send Now",
+        emoji="📤",
+        style=discord.ButtonStyle.success,
+        row=2,
+    )
+    async def send_now_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await _require_task_admin(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        target = await fetch_messageable(bot, self.channel_id)
+        if target is None:
+            await interaction.followup.send(
+                "Could not access the target channel.", ephemeral=True
+            )
+            return
+        compiled = _compile_guild_progress(self.guild_id)
+        guild_name = interaction.guild.name if interaction.guild else "Server"
+        embeds = build_progress_embeds_for_auto(
+            guild_name, compiled["entries"], compiled["overall"]
+        )
+        content = None
+        if self.mention_role_ids:
+            mentions = format_role_mentions(self.mention_role_ids, self.guild_id)
+            content = f"{mentions} 📊 **Weekly Team Task Progress Report**"
+        await target.send(
+            content=content,
+            embeds=embeds,
+            allowed_mentions=discord.AllowedMentions(everyone=True, roles=True),
+        )
+        await interaction.followup.send(
+            f"✅ Sent team progress report to <#{self.channel_id}>.",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
+        label="Stop Weekly",
+        emoji="🛑",
+        style=discord.ButtonStyle.danger,
+        row=2,
+    )
+    async def stop_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await _require_task_admin(interaction):
+            return
+        stopped = db.stop_progress_schedule(self.guild_id)
+        if stopped:
+            self.stop_btn.disabled = True
+            await interaction.response.edit_message(
+                content="🛑 Weekly progress report schedule stopped.",
+                view=self,
+            )
+        else:
+            await interaction.response.send_message(
+                "There is no active weekly progress report schedule to stop.",
+                ephemeral=True,
+            )
+
+
+class ProgressPanelView(discord.ui.View):
+    """Persistent panel for viewing progress, pinging roles, and setting up weekly reports."""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="View Progress",
+        emoji="📊",
+        style=discord.ButtonStyle.primary,
+        custom_id="progress_panel:view",
+    )
+    async def view_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not interaction.guild_id:
+            return
+        compiled = _compile_guild_progress(interaction.guild_id)
+        entries = compiled["entries"]
+        overall = compiled["overall"]
+        total_pages = get_total_pages(len(entries), PROGRESS_ENTRIES_PER_PAGE)
+        guild_name = interaction.guild.name if interaction.guild else "Server"
+        embed = build_progress_embed(
+            guild_name, entries, overall, page=1, page_size=PROGRESS_ENTRIES_PER_PAGE
+        )
+        await interaction.response.send_message(
+            embed=embed,
+            view=ProgressReportView(interaction.guild_id, page=1, total_pages=total_pages),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
+        label="Post & Ping",
+        emoji="📣",
+        style=discord.ButtonStyle.success,
+        custom_id="progress_panel:post_ping",
+    )
+    async def post_ping_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await _require_task_admin(interaction):
+            return
+        assert interaction.guild_id is not None and interaction.channel_id is not None
+        await interaction.response.send_message(
+            "Select the role(s) to ping and optional target channel, then click **Post & Ping Now**:",
+            view=ProgressPingRoleView(interaction.guild_id, interaction.channel_id),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
+        label="Weekly Setup",
+        emoji="⏰",
+        style=discord.ButtonStyle.secondary,
+        custom_id="progress_panel:setup",
+    )
+    async def setup_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await _require_task_admin(interaction):
+            return
+        assert interaction.guild_id is not None and interaction.channel_id is not None
+        schedule = db.get_progress_schedule(interaction.guild_id)
+        summary = _format_progress_schedule_summary(schedule, interaction.guild_id)
+        view = WeeklyProgressSetupView(
+            interaction.guild_id,
+            default_channel_id=interaction.channel_id,
+            existing_schedule=schedule,
+        )
+        await interaction.response.send_message(
+            f"⏰ **Weekly Team Progress Report Setup**\n{summary}\n\n"
+            "1. Select the role(s) to ping weekly.\n"
+            "2. Select the target channel (optional, defaults to this channel).\n"
+            "3. Click **Set Date & Time** to save the weekly schedule.",
+            view=view,
+            ephemeral=True,
+        )
+
+
+class ProgressGroup(
+    app_commands.Group,
+    name="progress",
+    description="Compile and schedule team task progress reports.",
+):
+    @app_commands.command(
+        name="show",
+        description="Compile everyone's task progress across all task list threads.",
+    )
+    @app_commands.describe(
+        role="Optional role to ping when posting the report",
+        channel="Optional channel to post the report in (defaults to here)",
+    )
+    async def progress_show(
+        self,
+        interaction: discord.Interaction,
+        role: Optional[discord.Role] = None,
+        channel: Optional[discord.TextChannel] = None,
+    ) -> None:
+        if not interaction.guild_id:
+            await interaction.response.send_message(
+                "This command can only be used inside a server.", ephemeral=True
+            )
+            return
+        compiled = _compile_guild_progress(interaction.guild_id)
+        entries = compiled["entries"]
+        overall = compiled["overall"]
+        guild_name = interaction.guild.name if interaction.guild else "Server"
+        total_pages = get_total_pages(len(entries), PROGRESS_ENTRIES_PER_PAGE)
+        embed = build_progress_embed(
+            guild_name, entries, overall, page=1, page_size=PROGRESS_ENTRIES_PER_PAGE
+        )
+        content = f"{role.mention} 📊 **Team Task Progress Update**" if role else None
+        allowed = discord.AllowedMentions(everyone=True, roles=True)
+
+        if channel is not None and channel.id != interaction.channel_id:
+            await interaction.response.defer(ephemeral=True)
+            embeds = build_progress_embeds_for_auto(guild_name, entries, overall)
+            await channel.send(
+                content=content,
+                embeds=embeds,
+                allowed_mentions=allowed,
+            )
+            await interaction.followup.send(
+                f"✅ Posted team progress report in {channel.mention}.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.send_message(
+            content=content,
+            embed=embed,
+            view=ProgressReportView(interaction.guild_id, page=1, total_pages=total_pages),
+            allowed_mentions=allowed,
+        )
+
+    @app_commands.command(
+        name="setup",
+        description="Configure the weekly automatic progress report and role ping.",
+    )
+    async def progress_setup(self, interaction: discord.Interaction) -> None:
+        if not await _require_task_admin(interaction):
+            return
+        assert interaction.guild_id is not None and interaction.channel_id is not None
+        schedule = db.get_progress_schedule(interaction.guild_id)
+        summary = _format_progress_schedule_summary(schedule, interaction.guild_id)
+        view = WeeklyProgressSetupView(
+            interaction.guild_id,
+            default_channel_id=interaction.channel_id,
+            existing_schedule=schedule,
+        )
+        await interaction.response.send_message(
+            f"⏰ **Weekly Team Progress Report Setup**\n{summary}\n\n"
+            "1. Select the role(s) to ping weekly.\n"
+            "2. Select the target channel (optional, defaults to this channel).\n"
+            "3. Click **Set Date & Time** to save the weekly schedule.",
+            view=view,
+            ephemeral=True,
+        )
+
+    @app_commands.command(
+        name="panel",
+        description="Post an interactive Team Progress panel with buttons.",
+    )
+    async def progress_panel(self, interaction: discord.Interaction) -> None:
+        if not await _require_task_admin(interaction):
+            return
+        await interaction.response.send_message(
+            "📊 **Team Progress Panel**\n"
+            "Use the buttons below to view everyone's task progress, post & ping a role, "
+            "or set up the weekly automatic report.",
+            view=ProgressPanelView(),
+        )
+
+    @app_commands.command(
+        name="schedule",
+        description="View the active weekly progress report schedule for this server.",
+    )
+    async def progress_schedule(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild_id:
+            await interaction.response.send_message(
+                "This command can only be used inside a server.", ephemeral=True
+            )
+            return
+        schedule = db.get_progress_schedule(interaction.guild_id)
+        summary = _format_progress_schedule_summary(schedule, interaction.guild_id)
+        await interaction.response.send_message(
+            f"⏰ **Weekly Progress Report Schedule**\n{summary}",
+            ephemeral=True,
+        )
+
+    @app_commands.command(
+        name="stop",
+        description="Stop the weekly automatic progress report for this server.",
+    )
+    async def progress_stop(self, interaction: discord.Interaction) -> None:
+        if not await _require_task_admin(interaction):
+            return
+        assert interaction.guild_id is not None
+        stopped = db.stop_progress_schedule(interaction.guild_id)
+        if stopped:
+            await interaction.response.send_message(
+                "🛑 Stopped the weekly automatic progress report.",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                "There is no active weekly progress report schedule to stop.",
+                ephemeral=True,
+            )
+
+
+# ======================================================================
 # Background Schedulers
 # ======================================================================
 @tasks.loop(seconds=30)
@@ -5555,9 +6277,50 @@ async def task_list_refresh_loop() -> None:
             )
 
 
+@tasks.loop(seconds=30)
+async def weekly_progress_loop() -> None:
+    """Send scheduled weekly team task progress reports with role pings."""
+    now = now_manila()
+    for sched in db.list_active_progress_schedules():
+        try:
+            next_run_dt = from_utc_iso_to_manila(sched["next_run_at"])
+            if now < next_run_dt:
+                continue
+
+            channel = await fetch_messageable(bot, int(sched["channel_id"]))
+            if channel is not None:
+                guild = bot.get_guild(int(sched["guild_id"]))
+                guild_name = guild.name if guild else "Server"
+                compiled = _compile_guild_progress(int(sched["guild_id"]))
+                embeds = build_progress_embeds_for_auto(
+                    guild_name,
+                    compiled["entries"],
+                    compiled["overall"],
+                    now_dt=now,
+                )
+                mentions = format_role_mentions(
+                    sched.get("mention_role_ids"), int(sched["guild_id"])
+                )
+                await channel.send(
+                    content=f"{mentions} 📊 **Weekly Team Task Progress Report**",
+                    embeds=embeds,
+                    allowed_mentions=discord.AllowedMentions(everyone=True, roles=True),
+                )
+
+            next_dt = compute_next_weekly_run(next_run_dt, now=now)
+            db.advance_progress_schedule(int(sched["guild_id"]), to_utc_iso(next_dt))
+        except Exception:
+            logger.exception(
+                "Error sending weekly progress report for guild %s in channel %s",
+                sched.get("guild_id"),
+                sched.get("channel_id"),
+            )
+
+
 @meeting_scheduler_loop.before_loop
 @task_deadline_ping_loop.before_loop
 @task_list_refresh_loop.before_loop
+@weekly_progress_loop.before_loop
 async def _wait_until_ready() -> None:
     await bot.wait_until_ready()
 
