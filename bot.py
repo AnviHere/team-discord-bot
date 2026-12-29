@@ -47,6 +47,7 @@ from logic import (
     parse_deadline_date,
     parse_manila_datetime,
     parse_user_task_message,
+    render_progress_bar,
     render_task_list_message,
     to_utc_iso,
 )
@@ -5420,9 +5421,15 @@ def _default_weekly_message(weekday: int) -> str:
     return f"Happy {day_name}s! Don't forget to add and update your tasks!"
 
 
+def _format_bar_prefix(done: int, total: int, length: int = 10) -> str:
+    bar = render_progress_bar(done, total, length=length)
+    return f"`{bar}` " if bar else ""
+
+
 def _format_progress_entry_block(entry: dict, *, rank_index: int = -1) -> str:
     stats = entry["stats"]
     list_type = (entry.get("list_type") or "art").capitalize()
+    bar_prefix = _format_bar_prefix(stats["done"], stats["total"], length=10)
     medal = format_progress_medal(rank_index, stats)
     prefix = f"{medal} " if medal else ""
     header = f"{prefix}<@{entry['owner_user_id']}> • <#{entry['channel_id']}> ({list_type})"
@@ -5441,7 +5448,7 @@ def _format_progress_entry_block(entry: dict, *, rank_index: int = -1) -> str:
     detail_suffix = f" • {' · '.join(details)}" if details else ""
     return (
         f"{header}\n"
-        f"**{stats['pct']}%** ({stats['done']}/{stats['total']}){detail_suffix}"
+        f"{bar_prefix}**{stats['pct']}%** ({stats['done']}/{stats['total']}){detail_suffix}"
     )
 
 
@@ -5450,11 +5457,12 @@ def build_progress_embed(
     entries: list[dict],
     overall: dict,
     *,
+    projects: Optional[list[dict]] = None,
     page: int = 1,
     page_size: int = PROGRESS_ENTRIES_PER_PAGE,
     now_dt: Optional[Any] = None,
 ) -> discord.Embed:
-    """Build a Discord embed displaying team and per-thread task progress."""
+    """Build a Discord embed displaying team, per-project, and per-thread task progress."""
     current = now_dt if now_dt is not None else now_manila()
     total_pages = get_total_pages(len(entries), page_size)
     clamped = clamp_page(page, len(entries), page_size)
@@ -5473,16 +5481,41 @@ def build_progress_embed(
     if total_pages > 1:
         title = f"{title} (Page {clamped}/{total_pages})"
 
+    overall_bar_prefix = _format_bar_prefix(overall["done"], overall["total"], length=12)
     lines = [
         f"**Overall Team Progress** ({len(entries)} thread{'s' if len(entries) != 1 else ''})",
-        f"**{pct}%** ({overall['done']}/{overall['total']} done)",
+        f"{overall_bar_prefix}**{pct}%** ({overall['done']}/{overall['total']} done)",
         f"🟨 In Progress: **{overall['in_progress']}**",
         f"🟪 Blocked: **{overall['blocked']}**",
         f"🟦 To Do: **{overall['todo']}**",
         f"💀 Overdue: **{overall['overdue']}**",
-        PROGRESS_REMINDER,
-        "────────────────────",
     ]
+
+    if projects:
+        lines.append("")
+        lines.append("**By Project**")
+        for proj in projects:
+            p_stats = proj["stats"]
+            p_bar_prefix = _format_bar_prefix(
+                p_stats["done"], p_stats["total"], length=10
+            )
+            p_label = (
+                f"<#{proj['project_id']}>"
+                if proj.get("project_id")
+                else f"**{proj['project_name']}**"
+            )
+            lines.append(
+                f"{p_label} — {p_bar_prefix}**{p_stats['pct']}%** "
+                f"({p_stats['done']}/{p_stats['total']})"
+            )
+
+    lines.extend(
+        [
+            "",
+            PROGRESS_REMINDER,
+            "────────────────────",
+        ]
+    )
 
     if not entries:
         lines.append("_No task list threads found in this server yet. Use `/task init` in a thread._")
@@ -5535,8 +5568,20 @@ def _format_progress_schedule_summary(schedule: Optional[dict], guild_id: int) -
     )
 
 
-def _compile_guild_progress(guild_id: int) -> dict:
+async def _compile_guild_progress_async(guild_id: int) -> dict:
     task_lists_with_tasks = db.get_guild_task_lists_with_tasks(guild_id)
+    for tl in task_lists_with_tasks:
+        channel = await fetch_messageable(bot, int(tl["channel_id"]))
+        if channel is None:
+            continue
+        parent_id = getattr(channel, "parent_id", None)
+        parent = getattr(channel, "parent", None)
+        if parent_id:
+            tl["project_id"] = int(parent_id)
+            tl["project_name"] = getattr(parent, "name", None) or str(parent_id)
+        else:
+            tl["project_id"] = int(tl["channel_id"])
+            tl["project_name"] = getattr(channel, "name", None) or str(tl["channel_id"])
     return compile_team_progress(task_lists_with_tasks, today=now_manila().date())
 
 
@@ -5601,13 +5646,14 @@ async def refresh_progress_panel(panel: dict) -> None:
         return
 
     page = _extract_progress_page(msg)
-    compiled = _compile_guild_progress(guild_id)
+    compiled = await _compile_guild_progress_async(guild_id)
     guild = bot.get_guild(guild_id)
     guild_name = guild.name if guild else "Server"
     embed = build_progress_embed(
         guild_name,
         compiled["entries"],
         compiled["overall"],
+        projects=compiled["projects"],
         page=page,
         page_size=PROGRESS_ENTRIES_PER_PAGE,
     )
@@ -5633,8 +5679,9 @@ class ProgressUIView(discord.ui.View):
     ) -> None:
         if not interaction.guild_id or not interaction.message:
             return
+        await interaction.response.defer()
         current_page = _extract_progress_page(interaction.message)
-        compiled = _compile_guild_progress(interaction.guild_id)
+        compiled = await _compile_guild_progress_async(interaction.guild_id)
         entries = compiled["entries"]
         overall = compiled["overall"]
         total_pages = get_total_pages(len(entries), PROGRESS_ENTRIES_PER_PAGE)
@@ -5644,10 +5691,11 @@ class ProgressUIView(discord.ui.View):
             guild_name,
             entries,
             overall,
+            projects=compiled["projects"],
             page=target_page,
             page_size=PROGRESS_ENTRIES_PER_PAGE,
         )
-        await interaction.response.edit_message(embed=embed, view=self)
+        await interaction.edit_original_response(embed=embed, view=self)
 
     @discord.ui.button(
         label="Prev",
@@ -5918,12 +5966,13 @@ class ProgressGroup(
 
         await _delete_stored_progress_message(interaction.guild_id)
 
-        compiled = _compile_guild_progress(interaction.guild_id)
+        compiled = await _compile_guild_progress_async(interaction.guild_id)
         guild_name = interaction.guild.name if interaction.guild else "Server"
         embed = build_progress_embed(
             guild_name,
             compiled["entries"],
             compiled["overall"],
+            projects=compiled["projects"],
             page=1,
             page_size=PROGRESS_ENTRIES_PER_PAGE,
         )

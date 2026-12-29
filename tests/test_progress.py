@@ -17,13 +17,13 @@ from logic import (
 
 class ProgressLogicTests(unittest.TestCase):
     def test_render_progress_bar(self) -> None:
-        self.assertEqual(render_progress_bar(0, 0), "░░░░░░░░░░")
-        self.assertEqual(render_progress_bar(0, 10), "░░░░░░░░░░")
-        self.assertEqual(render_progress_bar(5, 10), "█████░░░░░")
+        self.assertEqual(render_progress_bar(0, 0), "")
+        self.assertEqual(render_progress_bar(0, 10), "")
+        self.assertEqual(render_progress_bar(5, 10), "█████")
         self.assertEqual(render_progress_bar(10, 10), "██████████")
         self.assertEqual(render_progress_bar(15, 10), "██████████")
-        self.assertEqual(render_progress_bar(-2, 10), "░░░░░░░░░░")
-        self.assertEqual(render_progress_bar(1, 2, length=6), "███░░░")
+        self.assertEqual(render_progress_bar(-2, 10), "")
+        self.assertEqual(render_progress_bar(1, 2, length=6), "███")
         with self.assertRaises(ValueError):
             render_progress_bar(1, 2, length=0)
 
@@ -68,6 +68,8 @@ class ProgressLogicTests(unittest.TestCase):
                 "channel_id": 101,
                 "owner_user_id": 11,
                 "list_type": "art",
+                "project_id": 900,
+                "project_name": "Alpha",
                 "tasks": [
                     {"id": 1, "status": "todo", "deadline": "2026-12-20"},
                     {"id": 2, "status": "done", "deadline": None},
@@ -78,6 +80,8 @@ class ProgressLogicTests(unittest.TestCase):
                 "channel_id": 102,
                 "owner_user_id": 22,
                 "list_type": "dev",
+                "project_id": 901,
+                "project_name": "Beta",
                 "tasks": [
                     {"id": 3, "status": "done", "deadline": None},
                     {"id": 4, "status": "done", "deadline": None},
@@ -88,6 +92,8 @@ class ProgressLogicTests(unittest.TestCase):
                 "channel_id": 103,
                 "owner_user_id": 33,
                 "list_type": "art",
+                "project_id": 900,
+                "project_name": "Alpha",
                 "tasks": [],
             },
         ]
@@ -101,6 +107,12 @@ class ProgressLogicTests(unittest.TestCase):
         self.assertEqual(compiled["overall"]["done"], 3)
         self.assertEqual(compiled["overall"]["overdue"], 1)
         self.assertEqual(compiled["overall"]["pct"], 75)
+        projects = compiled["projects"]
+        self.assertEqual([p["project_name"] for p in projects], ["Beta", "Alpha"])
+        self.assertEqual(projects[0]["stats"]["pct"], 100)
+        self.assertEqual(projects[0]["thread_count"], 1)
+        self.assertEqual(projects[1]["stats"]["pct"], 50)
+        self.assertEqual(projects[1]["thread_count"], 2)
 
     def test_compute_next_weekly_run(self) -> None:
         now = datetime(2026, 12, 29, 10, 0, tzinfo=MANILA_TZ)

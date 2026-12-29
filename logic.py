@@ -490,15 +490,15 @@ WEEKDAY_NAMES = (
 
 
 def render_progress_bar(done: int, total: int, length: int = 10) -> str:
-    """Render a fixed-width monospace progress bar using filled/empty blocks."""
+    """Render a monospace progress bar using only filled blocks (no incomplete dots)."""
     if length <= 0:
         raise ValueError("length must be positive.")
     if total <= 0:
-        return "░" * length
+        return ""
     clamped_done = max(0, min(done, total))
     filled = round((clamped_done / total) * length)
     filled = max(0, min(filled, length))
-    return ("█" * filled) + ("░" * (length - filled))
+    return "█" * filled
 
 
 def compute_progress_stats(
@@ -546,24 +546,42 @@ def compute_progress_stats(
 def compile_team_progress(
     task_lists_with_tasks: list[dict], today: Optional[date] = None
 ) -> dict:
-    """Compile per-thread progress entries and overall team totals."""
+    """Compile per-thread progress entries, per-project totals, and overall team totals."""
     today = today or now_manila().date()
     entries: list[dict] = []
     all_tasks: list[dict] = []
+    project_buckets: dict[object, dict] = {}
 
     for tl in task_lists_with_tasks:
         tasks = list(tl.get("tasks") or [])
         all_tasks.extend(tasks)
         stats = compute_progress_stats(tasks, today=today)
+        project_id = tl.get("project_id")
+        project_name = tl.get("project_name")
         entries.append(
             {
                 "task_list_id": tl["id"],
                 "channel_id": tl["channel_id"],
                 "owner_user_id": tl["owner_user_id"],
                 "list_type": tl.get("list_type") or "art",
+                "project_id": project_id,
+                "project_name": project_name,
                 "stats": stats,
             }
         )
+        if project_id is not None or project_name:
+            key = project_id if project_id is not None else str(project_name)
+            bucket = project_buckets.setdefault(
+                key,
+                {
+                    "project_id": project_id,
+                    "project_name": project_name or str(project_id),
+                    "thread_count": 0,
+                    "tasks": [],
+                },
+            )
+            bucket["thread_count"] += 1
+            bucket["tasks"].extend(tasks)
 
     entries.sort(
         key=lambda e: (
@@ -574,9 +592,29 @@ def compile_team_progress(
             int(e["task_list_id"]),
         )
     )
+    projects: list[dict] = []
+    for bucket in project_buckets.values():
+        p_stats = compute_progress_stats(bucket["tasks"], today=today)
+        projects.append(
+            {
+                "project_id": bucket["project_id"],
+                "project_name": bucket["project_name"],
+                "thread_count": bucket["thread_count"],
+                "stats": p_stats,
+            }
+        )
+    projects.sort(
+        key=lambda p: (
+            -p["stats"]["pct"],
+            -p["stats"]["done"],
+            -p["stats"]["total"],
+            str(p["project_name"]).lower(),
+        )
+    )
     overall = compute_progress_stats(all_tasks, today=today)
     return {
         "entries": entries,
+        "projects": projects,
         "overall": overall,
     }
 
