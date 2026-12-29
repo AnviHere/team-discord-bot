@@ -47,7 +47,6 @@ from logic import (
     parse_deadline_date,
     parse_manila_datetime,
     parse_user_task_message,
-    render_progress_bar,
     render_task_list_message,
     to_utc_iso,
 )
@@ -5424,12 +5423,11 @@ def _default_weekly_message(weekday: int) -> str:
 def _format_progress_entry_block(entry: dict, *, rank_index: int = -1) -> str:
     stats = entry["stats"]
     list_type = (entry.get("list_type") or "art").capitalize()
-    bar = render_progress_bar(stats["done"], stats["total"])
     medal = format_progress_medal(rank_index, stats)
     prefix = f"{medal} " if medal else ""
     header = f"{prefix}<@{entry['owner_user_id']}> • <#{entry['channel_id']}> ({list_type})"
     if stats["total"] == 0:
-        return f"{header}\n`{bar}` **0%** (0/0) • _No tasks yet_"
+        return f"{header}\n**0%** (0/0) • _No tasks yet_"
 
     details: list[str] = []
     if stats["in_progress"]:
@@ -5443,7 +5441,7 @@ def _format_progress_entry_block(entry: dict, *, rank_index: int = -1) -> str:
     detail_suffix = f" • {' · '.join(details)}" if details else ""
     return (
         f"{header}\n"
-        f"`{bar}` **{stats['pct']}%** ({stats['done']}/{stats['total']}){detail_suffix}"
+        f"**{stats['pct']}%** ({stats['done']}/{stats['total']}){detail_suffix}"
     )
 
 
@@ -5475,16 +5473,13 @@ def build_progress_embed(
     if total_pages > 1:
         title = f"{title} (Page {clamped}/{total_pages})"
 
-    overall_bar = render_progress_bar(overall["done"], overall["total"], length=12)
     lines = [
         f"**Overall Team Progress** ({len(entries)} thread{'s' if len(entries) != 1 else ''})",
-        f"`{overall_bar}` **{pct}%** ({overall['done']}/{overall['total']} done)",
-        (
-            f"🟨 In Progress: **{overall['in_progress']}** · "
-            f"🟪 Blocked: **{overall['blocked']}** · "
-            f"🟦 To Do: **{overall['todo']}** · "
-            f"💀 Overdue: **{overall['overdue']}**"
-        ),
+        f"**{pct}%** ({overall['done']}/{overall['total']} done)",
+        f"🟨 In Progress: **{overall['in_progress']}**",
+        f"🟪 Blocked: **{overall['blocked']}**",
+        f"🟦 To Do: **{overall['todo']}**",
+        f"💀 Overdue: **{overall['overdue']}**",
         PROGRESS_REMINDER,
         "────────────────────",
     ]
