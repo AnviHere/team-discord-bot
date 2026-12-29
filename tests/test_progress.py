@@ -9,6 +9,7 @@ from logic import (
     compile_team_progress,
     compute_next_weekly_run,
     compute_progress_stats,
+    format_progress_medal,
     render_progress_bar,
     to_utc_iso,
 )
@@ -111,6 +112,14 @@ class ProgressLogicTests(unittest.TestCase):
         next_run = compute_next_weekly_run(past_anchor, now=now)
         self.assertEqual(next_run, datetime(2027, 1, 5, 9, 0, tzinfo=MANILA_TZ))
         self.assertEqual(next_run.weekday(), past_anchor.weekday())
+
+    def test_format_progress_medal(self) -> None:
+        self.assertEqual(format_progress_medal(0, {"total": 4, "pct": 100}), "🥇")
+        self.assertEqual(format_progress_medal(1, {"total": 4, "pct": 75}), "🥈")
+        self.assertEqual(format_progress_medal(2, {"total": 4, "pct": 50}), "🥉")
+        self.assertEqual(format_progress_medal(3, {"total": 4, "pct": 50}), "")
+        self.assertEqual(format_progress_medal(0, {"total": 4, "pct": 0}), "")
+        self.assertEqual(format_progress_medal(0, {"total": 0, "pct": 0}), "")
 
 
 class ProgressDatabaseTests(unittest.TestCase):

@@ -568,6 +568,7 @@ def compile_team_progress(
     entries.sort(
         key=lambda e: (
             -e["stats"]["pct"],
+            -e["stats"]["done"],
             -e["stats"]["total"],
             int(e["owner_user_id"]),
             int(e["task_list_id"]),
@@ -578,6 +579,17 @@ def compile_team_progress(
         "entries": entries,
         "overall": overall,
     }
+
+
+PROGRESS_MEDALS = ("🥇", "🥈", "🥉")
+PROGRESS_REMINDER = "💡 _Don't forget to add and update your tasks!_"
+
+
+def format_progress_medal(rank_index: int, stats: dict) -> str:
+    """Return a medal emoji for the top 3 ranked entries with progress > 0%."""
+    if 0 <= rank_index < len(PROGRESS_MEDALS) and stats.get("total", 0) > 0 and stats.get("pct", 0) > 0:
+        return PROGRESS_MEDALS[rank_index]
+    return ""
 
 
 def compute_next_weekly_run(

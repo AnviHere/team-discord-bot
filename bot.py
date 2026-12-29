@@ -29,6 +29,7 @@ from logic import (
     DISCORD_MAX_MESSAGE_LENGTH,
     MANILA_TZ,
     PROGRESS_ENTRIES_PER_PAGE,
+    PROGRESS_REMINDER,
     TASKS_PER_PAGE,
     WEEKDAY_NAMES,
     advance_recurring_datetime,
@@ -36,6 +37,7 @@ from logic import (
     compile_team_progress,
     compute_next_weekly_run,
     format_display_date,
+    format_progress_medal,
     format_role_mentions,
     from_utc_iso_to_manila,
     get_total_pages,
@@ -5411,11 +5413,13 @@ class CongratulateGroup(
 # ======================================================================
 # Team Progress Report & Weekly Auto-Ping
 # ======================================================================
-def _format_progress_entry_block(entry: dict) -> str:
+def _format_progress_entry_block(entry: dict, *, rank_index: int = -1) -> str:
     stats = entry["stats"]
     list_type = (entry.get("list_type") or "art").capitalize()
     bar = render_progress_bar(stats["done"], stats["total"])
-    header = f"<@{entry['owner_user_id']}> • <#{entry['channel_id']}> ({list_type})"
+    medal = format_progress_medal(rank_index, stats)
+    prefix = f"{medal} " if medal else ""
+    header = f"{prefix}<@{entry['owner_user_id']}> • <#{entry['channel_id']}> ({list_type})"
     if stats["total"] == 0:
         return f"{header}\n`{bar}` **0%** (0/0) • _No tasks yet_"
 
@@ -5473,14 +5477,15 @@ def build_progress_embed(
             f"🟦 To Do: **{overall['todo']}** · "
             f"💀 Overdue: **{overall['overdue']}**"
         ),
+        PROGRESS_REMINDER,
         "────────────────────",
     ]
 
     if not entries:
         lines.append("_No task list threads found in this server yet. Use `/task init` in a thread._")
     else:
-        for entry in page_entries:
-            lines.append(_format_progress_entry_block(entry))
+        for offset, entry in enumerate(page_entries):
+            lines.append(_format_progress_entry_block(entry, rank_index=start + offset))
 
     description = "\n".join(lines)
     if len(description) > 4096:
@@ -6079,6 +6084,7 @@ class ProgressGroup(
             return
         await interaction.response.send_message(
             "📊 **Team Progress Panel**\n"
+            f"{PROGRESS_REMINDER}\n"
             "Use the buttons below to view everyone's task progress, post & ping a role, "
             "or set up the weekly automatic report.",
             view=ProgressPanelView(),
