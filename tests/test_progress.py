@@ -17,13 +17,13 @@ from logic import (
 
 class ProgressLogicTests(unittest.TestCase):
     def test_render_progress_bar(self) -> None:
-        self.assertEqual(render_progress_bar(0, 0), "")
-        self.assertEqual(render_progress_bar(0, 10), "")
-        self.assertEqual(render_progress_bar(5, 10), "█████")
+        self.assertEqual(render_progress_bar(0, 0), "          ")
+        self.assertEqual(render_progress_bar(0, 10), "          ")
+        self.assertEqual(render_progress_bar(5, 10), "█████     ")
         self.assertEqual(render_progress_bar(10, 10), "██████████")
         self.assertEqual(render_progress_bar(15, 10), "██████████")
-        self.assertEqual(render_progress_bar(-2, 10), "")
-        self.assertEqual(render_progress_bar(1, 2, length=6), "███")
+        self.assertEqual(render_progress_bar(-2, 10), "          ")
+        self.assertEqual(render_progress_bar(1, 2, length=6), "███   ")
         with self.assertRaises(ValueError):
             render_progress_bar(1, 2, length=0)
 

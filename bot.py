@@ -5434,7 +5434,7 @@ def _format_progress_entry_block(entry: dict, *, rank_index: int = -1) -> str:
     prefix = f"{medal} " if medal else ""
     header = f"{prefix}<@{entry['owner_user_id']}> • <#{entry['channel_id']}> ({list_type})"
     if stats["total"] == 0:
-        return f"{header}\n**0%** (0/0) • _No tasks yet_"
+        return f"{header}\n{bar_prefix}**0%** (0/0) • _No tasks yet_"
 
     details: list[str] = []
     if stats["in_progress"]:

@@ -490,15 +490,15 @@ WEEKDAY_NAMES = (
 
 
 def render_progress_bar(done: int, total: int, length: int = 10) -> str:
-    """Render a monospace progress bar using only filled blocks (no incomplete dots)."""
+    """Render a fixed-width monospace progress bar using filled blocks and spaces."""
     if length <= 0:
         raise ValueError("length must be positive.")
     if total <= 0:
-        return ""
+        return " " * length
     clamped_done = max(0, min(done, total))
     filled = round((clamped_done / total) * length)
     filled = max(0, min(filled, length))
-    return "█" * filled
+    return ("█" * filled) + (" " * (length - filled))
 
 
 def compute_progress_stats(
